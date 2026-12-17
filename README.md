@@ -329,6 +329,25 @@ policy; historical origin requires the operator's retained approved source evide
 and exact outgoing object mapping. A header alone is not proof of origin.
 See [the approved profile](docs/superpowers/specs/2026-10-08-immutable-origin-profile.md).
 
+## Generic content rules, scopes, `scan`, and `audit`
+
+CommitGuard can optionally load an external, user-owned JSON policy file (`~/.config/commitguard/rules.json`, `COMMITGUARD_RULES`, `COMMITGUARD_RULES_JSON`, or `--rules` / `--rules-env`) to enforce generic content/path/identity rules and repository scopes without hardcoding any user-specific patterns into repositories.
+
+- **Scopes (`scopes`)** match normalized remote URLs (`remotes`) or directory prefixes (`gitdirs`). First match wins. Setting `"identity": "passthrough"` lets non-GitHub repositories (such as a separate corporate Git host) coexist on the same workstation while still enforcing `"identity": "gh"` and content rules on personal GitHub repositories.
+- **Rules (`rules`)** match `literal`, `regex`, or `glob` patterns across `targets` (`author`, `committer`, `message`, `diff`, `path`, `pr`), with optional `allow_paths` and `allow_repos` exemptions.
+- **Redacted diagnostics**: violations report only `rule_id`, `target`, and `location` and never echo matched sensitive text into terminal or CI logs.
+- **Hooks**: when a rules file is present, `pre-commit` inspects staged paths and diffs, `commit-msg` inspects messages, and `pre-push` inspects outgoing commits.
+- **Local & scheduled remote auditing**:
+
+```sh
+# Scan local staged changes, a commit range, or a full tree
+commitguard scan --staged --rules ~/.config/commitguard/rules.json
+commitguard scan --range origin/main..HEAD --tree HEAD --rules ~/.config/commitguard/rules.json
+
+# Audit GitHub repositories updated within the last 48 hours (e.g. daily cron / GitHub Actions)
+commitguard audit --owners my-user,my-org --since 48h --rules-env COMMITGUARD_RULES_JSON
+```
+
 ## CI/CD
 
 The [Integration workflow](.github/workflows/integration.yaml) follows the devcontainers Rust example: formatting, Clippy, commit message checks, upstream oracle tests, and native Linux/macOS tests and builds on x86_64 and ARM64. It verifies all release archives, checksums and build provenance before saving artifacts.

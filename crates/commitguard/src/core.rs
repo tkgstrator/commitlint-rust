@@ -358,14 +358,51 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
         return Err("pre-push requires remote name and exact destination URL".into());
     }
     let tools = tools(Some(cfg))?;
-    let identity = strict_account(&tools)?;
+    let policy = crate::rules::Policy::load_optional(None, None)?;
+    let dest_url = args[1].clone();
+    let root = crate::rules::repo_root(&tools.git);
+    let scope = policy
+        .as_ref()
+        .map(|p| p.resolve_scope(std::slice::from_ref(&dest_url), root.as_deref()));
+    let passthrough = scope
+        .as_ref()
+        .is_some_and(|s| s.identity == crate::rules::IdentityMode::Passthrough);
+    let has_rules = scope.as_ref().is_some_and(|s| !s.rule_ids.is_empty());
+
+    if passthrough && !has_rules {
+        return Ok(());
+    }
+
     let report = outgoing_at(
         &tools.git,
-        &[args[1].clone()],
+        std::slice::from_ref(&dest_url),
         pre_push_sources(&tools.git, payload)?,
     )?;
-    for oid in report.checked {
-        validate_commit(&tools.git, &oid, &identity)?;
+
+    if !passthrough {
+        let identity = strict_account(&tools)?;
+        for oid in &report.checked {
+            validate_commit(&tools.git, oid, &identity)?;
+        }
+    }
+
+    if let (Some(p), Some(s)) = (policy.as_ref(), scope.as_ref())
+        && has_rules
+    {
+        let slug = crate::rules::normalize_remote_url(&dest_url);
+        let mut all_findings = Vec::new();
+        for oid in &report.checked {
+            all_findings.extend(crate::audit::scan_commit(
+                &tools.git,
+                oid,
+                p,
+                s,
+                Some(&slug),
+            )?);
+        }
+        if !all_findings.is_empty() {
+            return Err(crate::rules::format_findings_error(&all_findings));
+        }
     }
     Ok(())
 }

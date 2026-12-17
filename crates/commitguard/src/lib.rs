@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod auth;
 pub mod bulk;
 pub mod cli;
@@ -7,6 +8,7 @@ pub mod hooks;
 pub mod install;
 pub mod policy;
 pub mod provenance;
+pub mod rules;
 pub mod util;
 pub mod wrapper;
 pub use commitlint_rust;

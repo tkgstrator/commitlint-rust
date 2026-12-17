@@ -1,6 +1,6 @@
 //! One dispatcher shared by the canonical `commitguard` and the compatible
 //! `gh-commit-guard` executables; only the reported name differs.
-use crate::{Config, Result, bulk, core, fix, hooks, install, util, wrapper};
+use crate::{Config, Result, audit, bulk, core, fix, hooks, install, util, wrapper};
 use std::path::PathBuf;
 
 fn run(name: &str) -> Result<i32> {
@@ -50,7 +50,7 @@ fn run(name: &str) -> Result<i32> {
             config = Some(Config::read(&path)?);
         }
     }
-    let mode=args.first().map(String::as_str).ok_or("usage: gh-commit-guard <account|identity|message|commits|push|pre-push|hook|sign|git|install|bulk-write|bulk-write-tags|version>")?;
+    let mode=args.first().map(String::as_str).ok_or("usage: gh-commit-guard <account|identity|message|commits|push|pre-push|scan|audit|hook|sign|git|install|bulk-write|bulk-write-tags|version>")?;
     match mode {
         "version" => {
             println!("{name} {}", env!("CARGO_PKG_VERSION"));
@@ -78,6 +78,8 @@ fn run(name: &str) -> Result<i32> {
                 .ok_or("install guard before using Git proxy")?,
             &args[1..],
         ),
+        "scan" => audit::run_scan(&args[1..], config.as_ref()),
+        "audit" => audit::run_audit(&args[1..], config.as_ref()),
         "hook" => {
             let hook = args.get(1).ok_or("hook name required")?;
             hooks::run(

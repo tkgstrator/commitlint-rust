@@ -32,7 +32,7 @@ fn run(name: &str) -> Result<i32> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("account" | "identity" | "commits" | "push" | "pre-push")
+        Some("account" | "gitlab-account" | "identity" | "commits" | "push" | "pre-push")
     ) && args.get(1).map(String::as_str) == Some("--strict")
     {
         strict = true;
@@ -50,7 +50,7 @@ fn run(name: &str) -> Result<i32> {
             config = Some(Config::read(&path)?);
         }
     }
-    let mode=args.first().map(String::as_str).ok_or("usage: gh-commit-guard <account|identity|message|commits|push|pre-push|scan|audit|hook|sign|git|install|bulk-write|bulk-write-tags|version>")?;
+    let mode=args.first().map(String::as_str).ok_or("usage: gh-commit-guard <account|gitlab-account|identity|message|commits|push|pre-push|scan|audit|hook|sign|git|install|bulk-write|bulk-write-tags|version>")?;
     match mode {
         "version" => {
             println!("{name} {}", env!("CARGO_PKG_VERSION"));
@@ -95,6 +95,10 @@ fn run(name: &str) -> Result<i32> {
                 &format!("sign-{kind}"),
                 &args[2..],
             )
+        }
+        "gitlab-account" => {
+            crate::gitlab::run_account(&args[1..])?;
+            Ok(0)
         }
         "account" | "identity" | "message" | "commits" | "push" | "pre-push" => {
             core::check(mode, &args[1..], config.as_ref())?;

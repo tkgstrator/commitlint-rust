@@ -5,13 +5,36 @@ use std::fs;
 
 const EMAIL: &str = "alice@corp.example";
 
-const GHE_OVERRIDE: &str = r#"{
+const GHE_PASSTHROUGH: &str = r#"{
   "schema_version": 1,
   "scopes": [
-    { "name": "ghe", "remotes": ["ghe.corp.example/**"], "identity": "gh", "rules": [] }
+    { "name": "ghe", "remotes": ["ghe.corp.example/**"], "identity": "passthrough", "rules": [] }
   ],
   "rules": []
 }"#;
+
+/// Makes `gh` report a login for `host` (like `gh auth token --hostname <host>` does from its credential store) and
+/// records every gh invocation, so tests can assert which questions were asked.
+fn gh_logged_in_to(f: &Fixture, host: &str) {
+    let real = f.bin.join("gh-fixture");
+    fs::rename(f.bin.join("gh"), &real).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1 $2 $3 $4" = "auth token --hostname {host}" ]; then echo 'fixture-ghe-token'; exit 0; fi
+exec "{real}" "$@"
+"#,
+            log = f.root.join("gh-calls.log").display(),
+            real = real.display(),
+        ),
+    );
+}
+
+fn gh_calls(f: &Fixture) -> String {
+    fs::read_to_string(f.root.join("gh-calls.log")).unwrap_or_default()
+}
 
 /// Only needed to override the origin-domain choice; nothing else here uses a rules file.
 fn write_rules(f: &Fixture, json: &str) {
@@ -31,22 +54,47 @@ const OWN_GITHUB: [(&str, &str); 4] = [
     ("GIT_COMMITTER_EMAIL", "44+tester@users.noreply.github.com"),
 ];
 
-/// A `glab` stand-in. It answers `api --hostname <host> user` like GitLab and records the hostname it was asked for.
+/// A `glab` stand-in. It answers `api --hostname <host> user` like GitLab (recording the hostname it was asked for)
+/// and `config get token --host <host>` with the contents of `glab-token.txt`; an empty file means "not logged in".
 fn install_glab(f: &Fixture, body: &str) {
+    let token = f.root.join("glab-token.txt");
+    if !token.exists() {
+        fs::write(&token, "token-a\n").unwrap();
+    }
     executable(
         &f.bin.join("glab"),
         &format!(
             r#"#!/bin/sh
+if [ "$1" = config ] && [ "$2" = get ] && [ "$3" = token ] && [ "$4" = --host ]; then
+  # The tests run with a PATH holding only this directory: shell builtins only (no cat).
+  IFS= read -r token < "{token}" || true
+  printf '%s\n' "$token"; exit 0
+fi
 if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$4" = user ]; then
   printf '%s\n' "$3" >> "{log}"
   {body}
 fi
 echo 'unexpected glab command' >&2; exit 78
 "#,
+            token = token.display(),
             log = f.root.join("glab-hosts.log").display(),
             body = body,
         ),
     );
+}
+
+fn set_glab_token(f: &Fixture, token: &str) {
+    fs::write(f.root.join("glab-token.txt"), format!("{token}\n")).unwrap();
+}
+
+fn glab_answers(f: &Fixture) -> usize {
+    glab_hosts(f).map_or(0, |log| log.lines().count())
+}
+
+fn glab_account(email: &str) -> String {
+    format!(
+        r#"echo '{{"username":"alice","commit_email":"{email}","email":"public@corp.example"}}'; exit 0;"#
+    )
 }
 
 fn glab_ok(f: &Fixture) {
@@ -322,21 +370,224 @@ fn origin_decides_not_the_other_remotes() {
 }
 
 #[test]
-fn a_scope_can_force_gh_for_a_self_hosted_github() {
+fn a_host_gh_is_logged_in_to_is_never_treated_as_gitlab() {
     let f = Fixture::new();
     accepted(f.canonical_install(&[]));
     glab_ok(&f);
+    gh_logged_in_to(&f, "ghe.corp.example");
     let repo = work_repo(&f, "ghe", "https://ghe.corp.example/tester/app.git");
 
-    // Without a scope, any host other than github.com is a GitLab.
-    refused(f.guarded(&["commit", "-m", "chore: x"], &repo, &OWN_GITHUB));
+    // gh is authenticated for this host, so it is a GitHub: glab is not asked. Only github.com accounts can be
+    // verified, so the commit is refused (fail closed) with a message that says why.
+    for email in [EMAIL, "44+tester@users.noreply.github.com"] {
+        let out = f.guarded(&["commit", "-m", "chore: x"], &repo, &identity(email));
+        refused(out.clone());
+        assert!(stderr(&out).contains("only github.com"), "{}", stderr(&out));
+    }
+    assert_eq!(
+        glab_hosts(&f),
+        None,
+        "glab must not be asked about a host gh is logged in to"
+    );
 
-    // The optional scope says this host is GitHub: gh decides and glab is never asked.
-    write_rules(&f, GHE_OVERRIDE);
-    accepted(f.guarded(&["commit", "-m", "chore: x"], &repo, &OWN_GITHUB));
+    // An explicit scope is the way out for such a host.
+    write_rules(&f, GHE_PASSTHROUGH);
+    accepted(f.guarded(&["commit", "-m", "chore: x"], &repo, &identity(EMAIL)));
+}
+
+#[test]
+fn deciding_the_provider_never_contacts_a_server() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    glab_ok(&f);
+    gh_logged_in_to(&f, "ghe.corp.example");
+    let gitlab = work_repo(&f, "gl", "git@gitlab.corp.example:team/app.git");
+    accepted(f.guarded(&["commit", "-m", "仕事の変更"], &gitlab, &identity(EMAIL)));
+    let github = work_repo(&f, "gh", "https://github.com/tester/app.git");
+    accepted(f.guarded(&["commit", "-m", "chore: x"], &github, &OWN_GITHUB));
+    // `gh auth status` validates the token online; only the local credential lookup is allowed for deciding.
+    let calls = gh_calls(&f);
+    assert!(!calls.contains("auth status"), "{calls}");
+    assert!(
+        calls.contains("auth token --hostname gitlab.corp.example"),
+        "{calls}"
+    );
+}
+
+fn cli(f: &Fixture, repo: &std::path::Path, args: &[&str]) -> std::process::Output {
+    f.command(
+        &f.guard_root().join("bin/commitguard"),
+        args,
+        repo,
+        &[],
+        None,
+    )
+}
+
+#[test]
+fn the_account_is_asked_of_the_server_once_and_then_served_from_the_cache() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    install_glab(&f, &glab_account(EMAIL));
+    let repo = work_repo(&f, "cache", "git@gitlab.corp.example:team/app.git");
+    // One commit runs several hooks; the first use asks the server, nothing after that does.
+    accepted(f.guarded(&["commit", "-m", "one"], &repo, &identity(EMAIL)));
+    assert_eq!(glab_answers(&f), 1, "{:?}", glab_hosts(&f));
+    fs::write(repo.join("b.txt"), "y\n").unwrap();
+    f.raw(&["add", "b.txt"], &repo, &[]);
+    accepted(f.guarded(&["commit", "-m", "two"], &repo, &identity(EMAIL)));
+    assert_eq!(glab_answers(&f), 1);
+
+    // Offline (the server no longer answers): the cached account keeps working, and still refuses a wrong email.
+    install_glab(&f, "echo 'offline' >&2; exit 1;");
+    fs::write(repo.join("c.txt"), "z\n").unwrap();
+    f.raw(&["add", "c.txt"], &repo, &[]);
+    accepted(f.guarded(&["commit", "-m", "three"], &repo, &identity(EMAIL)));
     refused(f.guarded(
-        &["commit", "--allow-empty", "-m", "chore: y"],
+        &["commit", "--allow-empty", "-m", "four"],
+        &repo,
+        &identity("someone@else.example"),
+    ));
+    assert_eq!(
+        glab_answers(&f),
+        1,
+        "the offline glab must not even be asked"
+    );
+
+    // The same account is shared by every repository on the host.
+    let other = work_repo(&f, "cache2", "https://gitlab.corp.example/team/other.git");
+    accepted(f.guarded(&["commit", "-m", "five"], &other, &identity(EMAIL)));
+    assert_eq!(glab_answers(&f), 1);
+}
+
+#[test]
+fn a_different_token_does_not_reuse_the_cached_account() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    install_glab(&f, &glab_account(EMAIL));
+    let repo = work_repo(&f, "token", "git@gitlab.corp.example:team/app.git");
+    accepted(f.guarded(&["commit", "-m", "one"], &repo, &identity(EMAIL)));
+    assert_eq!(glab_answers(&f), 1);
+
+    // glab now holds another account's token: the old answer must not be trusted, the server is asked again.
+    set_glab_token(&f, "token-b");
+    install_glab(&f, &glab_account("bob@corp.example"));
+    refused(f.guarded(
+        &["commit", "--allow-empty", "-m", "two"],
         &repo,
         &identity(EMAIL),
     ));
+    accepted(f.guarded(
+        &["commit", "--allow-empty", "-m", "three"],
+        &repo,
+        &identity("bob@corp.example"),
+    ));
+    assert_eq!(glab_answers(&f), 2);
+
+    // Going back to the first token finds its own cached account again, with no further question.
+    set_glab_token(&f, "token-a");
+    accepted(f.guarded(
+        &["commit", "--allow-empty", "-m", "four"],
+        &repo,
+        &identity(EMAIL),
+    ));
+    assert_eq!(glab_answers(&f), 2);
+}
+
+#[test]
+fn strict_gitlab_account_refreshes_a_changed_email() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    install_glab(&f, &glab_account(EMAIL));
+    let repo = work_repo(&f, "refresh", "git@gitlab.corp.example:team/app.git");
+    accepted(f.guarded(&["commit", "-m", "one"], &repo, &identity(EMAIL)));
+
+    // The commit email is changed on GitLab. The cache keeps answering with the old one until it is refreshed.
+    install_glab(&f, &glab_account("new@corp.example"));
+    refused(f.guarded(
+        &["commit", "--allow-empty", "-m", "two"],
+        &repo,
+        &identity("new@corp.example"),
+    ));
+    assert_eq!(glab_answers(&f), 1);
+
+    let out = cli(
+        &f,
+        &repo,
+        &["--strict", "gitlab-account", "gitlab.corp.example"],
+    );
+    accepted(out.clone());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("new@corp.example"));
+    assert_eq!(glab_answers(&f), 2);
+    accepted(f.guarded(
+        &["commit", "--allow-empty", "-m", "three"],
+        &repo,
+        &identity("new@corp.example"),
+    ));
+    refused(f.guarded(
+        &["commit", "--allow-empty", "-m", "four"],
+        &repo,
+        &identity(EMAIL),
+    ));
+    assert_eq!(glab_answers(&f), 2);
+
+    // Without --strict the command only reports the cached account.
+    let again = cli(&f, &repo, &["gitlab-account", "gitlab.corp.example"]);
+    accepted(again);
+    assert_eq!(glab_answers(&f), 2);
+    refused(cli(&f, &repo, &["gitlab-account"]));
+    refused(cli(&f, &repo, &["gitlab-account", "not a host"]));
+}
+
+#[test]
+fn no_cache_is_written_when_glab_has_no_token_or_no_email_and_the_token_is_never_stored() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    let repo = work_repo(&f, "nocache", "git@gitlab.corp.example:team/app.git");
+
+    // Not logged in (glab holds no token for the host): refused, glab is never asked for the account.
+    install_glab(&f, &glab_account(EMAIL));
+    set_glab_token(&f, "");
+    let out = f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL));
+    refused(out.clone());
+    assert!(
+        stderr(&out).contains("not authenticated"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(glab_answers(&f), 0);
+
+    // An account without an email is not cached either, so fixing it on GitLab is picked up at once.
+    set_glab_token(&f, "token-secret-value");
+    install_glab(&f, r#"echo '{"username":"alice"}'; exit 0;"#);
+    refused(f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL)));
+    install_glab(&f, &glab_account(EMAIL));
+    accepted(f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL)));
+    assert_eq!(glab_answers(&f), 2);
+
+    // The cache file holds the email and a fingerprint, never the token.
+    let state = f.home.join(".local/state/commitguard");
+    let mut seen = 0;
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("gitlab-")
+        {
+            seen += 1;
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(EMAIL) && !text.contains("token-secret-value"),
+                "{text}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+    }
+    assert_eq!(seen, 1);
 }

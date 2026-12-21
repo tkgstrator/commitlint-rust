@@ -364,16 +364,19 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
     let scope = policy
         .as_ref()
         .map(|p| p.resolve_scope(std::slice::from_ref(&dest_url), root.as_deref()));
-    // The push destination's domain decides (github.com: gh, any other host: glab) unless a scope says
-    // otherwise; a destination without a host (a local bare remote) falls back to the repository's origin.
-    let provider = crate::provider::detect(&[crate::rules::normalize_remote_url(&dest_url)])
-        .unwrap_or_else(|| crate::provider::of_repo(&tools.git));
+    // The push destination's host decides (github.com or a host gh is logged in to: gh, otherwise glab) unless a
+    // scope says otherwise; a destination without a host (a local bare remote) falls back to the repository's origin.
+    let provider =
+        crate::provider::detect(&[crate::rules::normalize_remote_url(&dest_url)], &|host| {
+            crate::provider::gh_logged_in(&tools.gh, host)
+        })
+        .unwrap_or_else(|| crate::provider::of_repo(&tools.git, &tools.gh));
     let mode = crate::provider::effective_mode(
         scope
             .as_ref()
             .map_or(crate::rules::IdentityMode::Auto, |s| s.identity),
         &provider,
-    );
+    )?;
     let passthrough = mode == crate::rules::IdentityMode::Passthrough;
     let gitlab = mode == crate::rules::IdentityMode::Gitlab;
     let has_rules = scope.as_ref().is_some_and(|s| !s.rule_ids.is_empty());

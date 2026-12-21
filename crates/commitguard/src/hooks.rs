@@ -359,12 +359,12 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
         } else {
             (None, None)
         };
-        // The origin's domain decides (github.com: gh, any other host: glab) unless a scope says otherwise.
-        let provider = provider::of_repo(&cfg.git);
+        // The origin's host decides (github.com or a host gh is logged in to: gh, otherwise glab) unless a scope says otherwise.
+        let provider = provider::of_repo(&cfg.git, &cfg.gh);
         let mode = provider::effective_mode(
             scope.as_ref().map_or(IdentityMode::Auto, |s| s.identity),
             &provider,
-        );
+        )?;
         let passthrough = mode == IdentityMode::Passthrough;
         let gitlab = mode == IdentityMode::Gitlab;
 

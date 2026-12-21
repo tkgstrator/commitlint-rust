@@ -1,17 +1,20 @@
-//! Which forge a repository belongs to, decided only from the domain of its `origin` remote.
+//! Which forge a repository belongs to, decided from the domain of its `origin` remote and where `gh` is logged in.
 //!
-//! `github.com` is checked against the authenticated `gh` account; every other host is a GitLab and is checked
+//! The origin's host is looked up in `gh`'s authenticated hosts: `github.com` (and its sub-domains) is GitHub;
+//! any other host `gh` is logged in to is a GitHub Enterprise; every remaining host is a GitLab and is checked
 //! against the account `glab` is authenticated as on that host. No configuration is involved: a rules file may
 //! override the choice per scope (`"identity": "gh" | "gitlab" | "passthrough"`), but is never needed for it.
 //!
 //! A repository without any remote that has a host (a fresh `git init`, a local bare remote, `file://`) keeps the
 //! historical behaviour and is checked against `gh`.
-use crate::{rules, util};
+use crate::{Result, rules, util};
 use std::{path::Path, time::Duration};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider {
     GitHub,
+    /// A host other than `github.com` that `gh` is authenticated for. Its identity cannot be checked yet.
+    GitHubEnterprise(String),
     /// The lowercase host of the GitLab instance (for `glab api --hostname`).
     GitLab(String),
 }
@@ -38,11 +41,29 @@ fn is_github_host(host: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com")
 }
 
-/// The provider named by the first remote with a host; `None` when no remote has one.
-pub fn detect(candidates: &[String]) -> Option<Provider> {
+/// Whether `gh` holds a login for `host`. This reads the local credential store (`gh auth token`), so it never
+/// contacts a server (`gh auth status` would validate the token online). The token is dropped unread; any failure
+/// counts as "not logged in".
+pub fn gh_logged_in(gh: &Path, host: &str) -> bool {
+    util::capture_env_bounded(
+        gh,
+        &["auth", "token", "--hostname", host].map(str::to_string),
+        None,
+        Duration::from_secs(15),
+        &[("GH_HOST", None)],
+        65536,
+    )
+    .is_ok_and(|output| output.code == 0 && !output.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+/// The provider named by the first remote with a host; `None` when no remote has one. `gh_hosts` answers whether
+/// `gh` is authenticated for a host; it is only asked about hosts other than `github.com`.
+pub fn detect(candidates: &[String], gh_hosts: &dyn Fn(&str) -> bool) -> Option<Provider> {
     first_host(candidates).map(|host| {
         if is_github_host(&host) {
             Provider::GitHub
+        } else if gh_hosts(&host) {
+            Provider::GitHubEnterprise(host)
         } else {
             Provider::GitLab(host)
         }
@@ -72,16 +93,27 @@ pub fn repo_remotes_origin_first(git: &Path) -> Vec<String> {
 }
 
 /// The provider of the repository at `git`'s current directory: its `origin` decides, GitHub when nothing does.
-pub fn of_repo(git: &Path) -> Provider {
-    detect(&repo_remotes_origin_first(git)).unwrap_or(Provider::GitHub)
+pub fn of_repo(git: &Path, gh: &Path) -> Provider {
+    detect(&repo_remotes_origin_first(git), &|host| {
+        gh_logged_in(gh, host)
+    })
+    .unwrap_or(Provider::GitHub)
 }
 
 /// Resolves `IdentityMode::Auto` to the check that belongs to `provider`; explicit modes are returned unchanged.
-pub fn effective_mode(mode: rules::IdentityMode, provider: &Provider) -> rules::IdentityMode {
+pub fn effective_mode(
+    mode: rules::IdentityMode,
+    provider: &Provider,
+) -> Result<rules::IdentityMode> {
     match (mode, provider) {
-        (rules::IdentityMode::Auto, Provider::GitLab(_)) => rules::IdentityMode::Gitlab,
-        (rules::IdentityMode::Auto, Provider::GitHub) => rules::IdentityMode::Gh,
-        (explicit, _) => explicit,
+        (rules::IdentityMode::Auto, Provider::GitLab(_)) => Ok(rules::IdentityMode::Gitlab),
+        (rules::IdentityMode::Auto, Provider::GitHub) => Ok(rules::IdentityMode::Gh),
+        (rules::IdentityMode::Auto, Provider::GitHubEnterprise(_)) => Err(
+            "gh is authenticated for this repository's host, but only github.com accounts can be \
+             verified; give the host an explicit `\"identity\"` scope to skip or choose the check"
+                .into(),
+        ),
+        (explicit, _) => Ok(explicit),
     }
 }
 
@@ -116,16 +148,29 @@ mod tests {
         }
     }
 
+    fn no_gh(_: &str) -> bool {
+        false
+    }
+
     #[test]
-    fn origin_domain_decides_the_provider() {
+    fn github_domains_are_github_without_asking_gh() {
+        let never = |host: &str| -> bool { panic!("gh must not be asked about {host}") };
         for github in [
             "https://github.com/me/app.git",
             "git@github.com:me/app.git",
             "ssh://git@ssh.github.com:443/me/app.git",
             "https://GitHub.com/me/app",
         ] {
-            assert_eq!(detect(&[n(github)]), Some(Provider::GitHub), "{github}");
+            assert_eq!(
+                detect(&[n(github)], &never),
+                Some(Provider::GitHub),
+                "{github}"
+            );
         }
+    }
+
+    #[test]
+    fn hosts_gh_is_not_logged_in_to_are_gitlab() {
         for (gitlab, host) in [
             (
                 "git@gitlab.corp.example:team/app.git",
@@ -140,11 +185,24 @@ mod tests {
             ("git@gitlab:team/app.git", "gitlab"),
         ] {
             assert_eq!(
-                detect(&[n(gitlab)]),
+                detect(&[n(gitlab)], &no_gh),
                 Some(Provider::GitLab(host.into())),
                 "{gitlab}"
             );
         }
+    }
+
+    #[test]
+    fn a_host_gh_is_logged_in_to_is_not_gitlab() {
+        let gh_hosts = |host: &str| host == "ghe.corp.example";
+        assert_eq!(
+            detect(&[n("https://ghe.corp.example/me/app.git")], &gh_hosts),
+            Some(Provider::GitHubEnterprise("ghe.corp.example".into()))
+        );
+        assert_eq!(
+            detect(&[n("git@gitlab.corp.example:me/app.git")], &gh_hosts),
+            Some(Provider::GitLab("gitlab.corp.example".into()))
+        );
     }
 
     #[test]
@@ -155,9 +213,9 @@ mod tests {
             "../app.git",
             "C:/repos/app.git",
         ] {
-            assert_eq!(detect(&[n(local)]), None, "{local}");
+            assert_eq!(detect(&[n(local)], &no_gh), None, "{local}");
         }
-        assert_eq!(detect(&[]), None);
+        assert_eq!(detect(&[], &no_gh), None);
     }
 
     #[test]
@@ -168,7 +226,7 @@ mod tests {
             n("https://github.com/a/b.git"),
         ];
         assert_eq!(
-            detect(&remotes),
+            detect(&remotes, &no_gh),
             Some(Provider::GitLab("gitlab.corp.example".into()))
         );
     }
@@ -177,11 +235,14 @@ mod tests {
     fn auto_resolves_to_the_provider_and_explicit_modes_win() {
         use rules::IdentityMode::*;
         let gitlab = Provider::GitLab("gitlab.corp.example".into());
-        assert_eq!(effective_mode(Auto, &Provider::GitHub), Gh);
-        assert_eq!(effective_mode(Auto, &gitlab), Gitlab);
+        let ghe = Provider::GitHubEnterprise("ghe.corp.example".into());
+        assert_eq!(effective_mode(Auto, &Provider::GitHub), Ok(Gh));
+        assert_eq!(effective_mode(Auto, &gitlab), Ok(Gitlab));
+        assert!(effective_mode(Auto, &ghe).is_err());
         for explicit in [Gh, Gitlab, Passthrough] {
-            assert_eq!(effective_mode(explicit, &Provider::GitHub), explicit);
-            assert_eq!(effective_mode(explicit, &gitlab), explicit);
+            for provider in [&Provider::GitHub, &gitlab, &ghe] {
+                assert_eq!(effective_mode(explicit, provider), Ok(explicit));
+            }
         }
     }
 }

@@ -1,32 +1,17 @@
-//! GitLab commit identity for scopes declared with `"identity": "gitlab"`.
+//! GitLab commit identity: the check for every repository whose `origin` is not on `github.com`
+//! (see `provider`), or whose scope declares `"identity": "gitlab"`.
 //!
-//! GitHub repositories are checked against the authenticated `gh` account. A scope for a GitLab host cannot be:
-//! the email GitLab attributes commits to is the account's `commit_email` on that host. For such scopes the
-//! author and committer **emails** must equal the `commit_email` (else the profile `email`) of the account that
-//! `glab` is authenticated as on the repository's host.
+//! GitHub repositories are checked against the authenticated `gh` account. A GitLab cannot be: the email it
+//! attributes commits to is the account's `commit_email` on that host. The author and committer **emails** must
+//! equal the `commit_email` (else the profile `email`) of the account that `glab` is authenticated as on the
+//! repository's host.
 //!
 //! Only the identity is checked. GitLab history has no commit message policy here (Japanese messages are fine),
 //! and names are not compared. Verification fails closed: without `glab`, a host, or a readable account the
 //! commit or push is refused. Diagnostics never echo an email address or host.
+use crate::provider::{self, Provider};
 use crate::{Result, core, util};
 use std::{path::Path, time::Duration};
-
-/// Host of a normalized remote (`host/path`, as produced by `rules::normalize_remote_url`); `None` for local paths.
-fn host_of(normalized: &str) -> Option<String> {
-    let (host, rest) = normalized.split_once('/')?;
-    let valid = !host.is_empty()
-        && !rest.is_empty()
-        && host.bytes().any(|b| b.is_ascii_alphabetic())
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    valid.then(|| host.to_ascii_lowercase())
-}
-
-/// First host found in `candidates`, in order.
-pub fn host(candidates: &[String]) -> Option<String> {
-    candidates.iter().find_map(|c| host_of(c))
-}
 
 fn valid_email(value: &str) -> bool {
     let value = value.trim();
@@ -73,22 +58,14 @@ pub fn account_email(host: &str) -> Result<String> {
     parse_commit_email(&output.stdout)
 }
 
-/// Expected commit email for a repository. `scope_remotes` (the remotes the scope matched) are tried before the
-/// repository's other remotes, so a GitHub mirror next to the GitLab origin never supplies the host.
-pub fn expected_email(git: &Path, scope_remotes: &[String]) -> Result<String> {
-    let mut candidates = scope_remotes.to_vec();
-    candidates.extend(
-        crate::rules::repo_remotes(git)
-            .iter()
-            .map(|r| crate::rules::normalize_remote_url(r)),
-    );
-    expected_email_from(&candidates)
-}
-
-/// Expected commit email for the first host found in `candidates` (normalized remotes).
-pub fn expected_email_from(candidates: &[String]) -> Result<String> {
-    let host = host(candidates)
-        .ok_or("cannot determine the GitLab host: the repository has no remote with a host")?;
+/// Expected commit email for a repository of `provider`. A GitHub provider only reaches here through an explicit
+/// `"identity": "gitlab"` scope, whose matched remotes then name the host.
+pub fn expected_email(provider: &Provider, scope_remotes: &[String]) -> Result<String> {
+    let host = match provider {
+        Provider::GitLab(host) => host.clone(),
+        Provider::GitHub => provider::first_host(scope_remotes)
+            .ok_or("cannot determine the GitLab host: the repository has no remote with a host")?,
+    };
     account_email(&host)
 }
 
@@ -147,38 +124,6 @@ pub fn check_commit(git: &Path, oid: &str, expected: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_is_taken_from_normalized_remotes_only() {
-        assert_eq!(
-            host_of("gitlab.corp.example/team/app").as_deref(),
-            Some("gitlab.corp.example")
-        );
-        assert_eq!(
-            host_of("GitLab.Corp.Example/a/b").as_deref(),
-            Some("gitlab.corp.example")
-        );
-        for local in [
-            "/srv/git/app.git",
-            "../app.git",
-            "app.git",
-            "",
-            "./x/y",
-            "~/x/y",
-        ] {
-            assert_eq!(host_of(local), None, "{local}");
-        }
-    }
-
-    #[test]
-    fn first_candidate_with_a_host_wins() {
-        let candidates = [
-            "/tmp/bare.git".to_string(),
-            "gitlab.corp.example/a/b".to_string(),
-        ];
-        assert_eq!(host(&candidates).as_deref(), Some("gitlab.corp.example"));
-        assert_eq!(host(&["/tmp/bare.git".to_string()]), None);
-    }
 
     #[test]
     fn commit_email_is_preferred_then_profile_email() {

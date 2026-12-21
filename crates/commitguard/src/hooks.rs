@@ -1,6 +1,6 @@
 //! Enforce native hooks while preserving the original hooks and their stdin.
 use crate::{
-    Config, Identity, Result, audit, core,
+    Config, Identity, Result, audit, core, provider,
     rules::{
         IdentityMode, Policy, Target, format_findings_error, normalize_remote_url, repo_remotes,
         repo_root,
@@ -359,12 +359,14 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
         } else {
             (None, None)
         };
-        let passthrough = scope
-            .as_ref()
-            .is_some_and(|s| s.identity == IdentityMode::Passthrough);
-        let gitlab = scope
-            .as_ref()
-            .is_some_and(|s| s.identity == IdentityMode::Gitlab);
+        // The origin's domain decides (github.com: gh, any other host: glab) unless a scope says otherwise.
+        let provider = provider::of_repo(&cfg.git);
+        let mode = provider::effective_mode(
+            scope.as_ref().map_or(IdentityMode::Auto, |s| s.identity),
+            &provider,
+        );
+        let passthrough = mode == IdentityMode::Passthrough;
+        let gitlab = mode == IdentityMode::Gitlab;
 
         if gitlab {
             // Identity only (emails of author/committer); GitLab has no commit message policy here.
@@ -372,7 +374,7 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
                 .as_ref()
                 .map(|s| s.matched_remotes.clone())
                 .unwrap_or_default();
-            let email = crate::gitlab::expected_email(&cfg.git, &matched)?;
+            let email = crate::gitlab::expected_email(&provider, &matched)?;
             crate::gitlab::check_effective(&cfg.git, &email, name != "pre-rebase")?;
         } else if !passthrough {
             let tools = core::tools(Some(cfg))?;

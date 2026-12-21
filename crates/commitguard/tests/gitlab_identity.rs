@@ -200,6 +200,7 @@ fn fails_closed_when_glab_is_missing_or_unauthenticated() {
     let out = f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL));
     refused(out.clone());
     assert!(stderr(&out).contains("glab"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("install glab"), "{}", stderr(&out));
     // glab present but not logged in.
     install_glab(&f, "echo 'not logged in' >&2; exit 1;");
     refused(f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL)));
@@ -550,17 +551,28 @@ fn no_cache_is_written_when_glab_has_no_token_or_no_email_and_the_token_is_never
     set_glab_token(&f, "");
     let out = f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL));
     refused(out.clone());
-    assert!(
-        stderr(&out).contains("not authenticated"),
-        "{}",
-        stderr(&out)
-    );
+    let text = stderr(&out);
+    assert!(text.contains("not authenticated"), "{text}");
+    // The error says what to run; it names a `<host>` placeholder, never the real host.
+    assert!(text.contains("glab auth login --hostname <host>"), "{text}");
+    assert!(!text.contains("gitlab.corp.example"), "{text}");
     assert_eq!(glab_answers(&f), 0);
 
     // An account without an email is not cached either, so fixing it on GitLab is picked up at once.
     set_glab_token(&f, "token-secret-value");
     install_glab(&f, r#"echo '{"username":"alice"}'; exit 0;"#);
-    refused(f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL)));
+    let no_email = f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL));
+    refused(no_email.clone());
+    let text = stderr(&no_email);
+    assert!(text.contains("no usable commit email"), "{text}");
+    assert!(
+        text.contains("commitguard --strict gitlab-account <host>"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("gitlab.corp.example") && !text.contains(EMAIL),
+        "{text}"
+    );
     install_glab(&f, &glab_account(EMAIL));
     accepted(f.guarded(&["commit", "-m", "x"], &repo, &identity(EMAIL)));
     assert_eq!(glab_answers(&f), 2);

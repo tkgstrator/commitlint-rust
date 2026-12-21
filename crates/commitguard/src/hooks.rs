@@ -362,8 +362,19 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
         let passthrough = scope
             .as_ref()
             .is_some_and(|s| s.identity == IdentityMode::Passthrough);
+        let gitlab = scope
+            .as_ref()
+            .is_some_and(|s| s.identity == IdentityMode::Gitlab);
 
-        if !passthrough {
+        if gitlab {
+            // Identity only (emails of author/committer); GitLab has no commit message policy here.
+            let matched = scope
+                .as_ref()
+                .map(|s| s.matched_remotes.clone())
+                .unwrap_or_default();
+            let email = crate::gitlab::expected_email(&cfg.git, &matched)?;
+            crate::gitlab::check_effective(&cfg.git, &email, name != "pre-rebase")?;
+        } else if !passthrough {
             let tools = core::tools(Some(cfg))?;
             let identity = core::account(&tools)?;
             core::check_effective(&cfg.git, &identity, name != "pre-rebase")?;

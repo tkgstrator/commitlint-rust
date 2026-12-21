@@ -364,9 +364,9 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
     let scope = policy
         .as_ref()
         .map(|p| p.resolve_scope(std::slice::from_ref(&dest_url), root.as_deref()));
-    let passthrough = scope
-        .as_ref()
-        .is_some_and(|s| s.identity == crate::rules::IdentityMode::Passthrough);
+    let mode = scope.as_ref().map(|s| s.identity);
+    let passthrough = mode == Some(crate::rules::IdentityMode::Passthrough);
+    let gitlab = mode == Some(crate::rules::IdentityMode::Gitlab);
     let has_rules = scope.as_ref().is_some_and(|s| !s.rule_ids.is_empty());
 
     if passthrough && !has_rules {
@@ -379,7 +379,18 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
         pre_push_sources(&tools.git, payload)?,
     )?;
 
-    if !passthrough {
+    if gitlab {
+        // Resolved online per push, like the gh account: the destination host is the one being pushed to.
+        let mut candidates = scope
+            .as_ref()
+            .map(|s| s.matched_remotes.clone())
+            .unwrap_or_default();
+        candidates.insert(0, crate::rules::normalize_remote_url(&dest_url));
+        let email = crate::gitlab::expected_email_from(&candidates)?;
+        for oid in &report.checked {
+            crate::gitlab::check_commit(&tools.git, oid, &email)?;
+        }
+    } else if !passthrough {
         let identity = strict_account(&tools)?;
         for oid in &report.checked {
             validate_commit(&tools.git, oid, &identity)?;

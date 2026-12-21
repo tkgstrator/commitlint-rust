@@ -20,6 +20,8 @@ pub const RULES_JSON_ENV: &str = "COMMITGUARD_RULES_JSON";
 #[serde(rename_all = "kebab-case")]
 pub enum IdentityMode {
     Gh,
+    /// Commit emails must equal the `commit_email` of the account `glab` is authenticated as on the repository's host.
+    Gitlab,
     Passthrough,
 }
 
@@ -233,6 +235,8 @@ pub struct ResolvedScope {
     pub scope_name: Option<String>,
     pub identity: IdentityMode,
     pub rule_ids: Vec<String>,
+    /// Normalized remotes of the repository that matched the scope; the GitLab host is read from these first.
+    pub matched_remotes: Vec<String>,
 }
 
 /// Redacted violation report: never stores or prints matched secret/PII text.
@@ -419,10 +423,20 @@ impl Policy {
                 (false, false) => false,
             };
             if matched {
+                let matched_remotes = norm_remotes
+                    .iter()
+                    .filter(|r| {
+                        scope.remotes.iter().any(|pat| {
+                            glob_match(&normalize_remote_url(pat).to_lowercase(), &r.to_lowercase())
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 return ResolvedScope {
                     scope_name: Some(scope.name.clone()),
                     identity: scope.identity,
                     rule_ids: scope.rule_ids.clone(),
+                    matched_remotes,
                 };
             }
         }
@@ -431,6 +445,7 @@ impl Policy {
             scope_name: None,
             identity: IdentityMode::Gh,
             rule_ids: self.rule_order.clone(),
+            matched_remotes: Vec::new(),
         }
     }
 

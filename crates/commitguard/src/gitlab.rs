@@ -38,7 +38,12 @@ pub fn parse_commit_email(bytes: &[u8]) -> Result<String> {
         .map(str::trim)
         .find(|value| valid_email(value))
         .map(str::to_string)
-        .ok_or_else(|| "the glab account has no usable commit email".into())
+        .ok_or_else(|| {
+            "the glab account has no usable commit email; set one in the GitLab profile, or sign in \
+             again with `glab auth login --hostname <host>` (read_user or api scope), then run \
+             `commitguard --strict gitlab-account <host>`"
+                .into()
+        })
 }
 
 const GLAB_ENV: [(&str, Option<&str>); 4] = [
@@ -66,7 +71,11 @@ fn context(glab: &Path, host: &str) -> Result<Context> {
         .map_err(|_| "invalid local credential")?
         .trim();
     if output.code != 0 || token.is_empty() || token.contains(['\n', '\r', '\0']) {
-        return Err("glab is not authenticated for this host".into());
+        return Err(
+            "glab is not authenticated for this host; run `glab auth login --hostname <host>` \
+                    and retry"
+                .into(),
+        );
     }
     let glab = glab
         .canonicalize()
@@ -138,7 +147,8 @@ fn fetch_email(glab: &Path, host: &str) -> Result<String> {
     )?;
     if output.code != 0 {
         return Err(
-            "cannot read the GitLab account from glab (is glab authenticated for this host?)"
+            "cannot read the GitLab account from glab; sign in again with \
+             `glab auth login --hostname <host>` (read_user or api scope) and retry"
                 .into(),
         );
     }
@@ -148,8 +158,11 @@ fn fetch_email(glab: &Path, host: &str) -> Result<String> {
 /// Commit email of the account `glab` is authenticated as on `host`. Served from the credential-bound cache; the
 /// server is asked only on the first use of a credential, or when `--strict` demands a fresh answer.
 pub fn account_email(host: &str) -> Result<String> {
-    let glab = util::find_tool("glab")
-        .map_err(|_| "glab is required for GitLab scopes but was not found".to_string())?;
+    let glab = util::find_tool("glab").map_err(|_| {
+        "glab is required for repositories not on github.com but was not found; install glab \
+             and run `glab auth login --hostname <host>`"
+            .to_string()
+    })?;
     let ctx = context(&glab, host)?;
     if !auth::is_strict()
         && let Ok(email) = read_cache(&ctx, host)

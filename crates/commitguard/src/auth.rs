@@ -72,7 +72,7 @@ fn context(tools: &Tools) -> Result<Context> {
     )?;
     if output.code != 0 || output.stdout.len() > 65536 {
         return Err(
-            "local gh credential unavailable; run --strict account after authenticating".into(),
+            "local gh credential unavailable; run `gh auth login`, then `commitguard --strict account`".into(),
         );
     }
     let token = std::str::from_utf8(&output.stdout)

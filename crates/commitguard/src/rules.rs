@@ -19,6 +19,10 @@ pub const RULES_JSON_ENV: &str = "COMMITGUARD_RULES_JSON";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdentityMode {
+    /// The check follows the domain of the repository's `origin` (see `provider`): `github.com` is checked against
+    /// `gh`, any other host against `glab`. This is the default and needs no configuration.
+    Auto,
+    /// Always the authenticated `gh` account, whatever the origin (for example GitHub Enterprise hosts).
     Gh,
     /// Commit emails must equal the `commit_email` of the account `glab` is authenticated as on the repository's host.
     Gitlab,
@@ -26,7 +30,7 @@ pub enum IdentityMode {
 }
 
 fn default_identity_mode() -> IdentityMode {
-    IdentityMode::Gh
+    IdentityMode::Auto
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -390,8 +394,8 @@ impl Policy {
     }
 
     /// Resolve which scope applies to a repository given its remote URLs and working directory.
-    /// First matching scope wins. When no scope matches (or no scopes are declared), defaults
-    /// fail-closed to `IdentityMode::Gh` with all rules active.
+    /// First matching scope wins. When no scope matches (or no scopes are declared), the identity
+    /// is `IdentityMode::Auto` (decided by the origin domain) with all rules active.
     pub fn resolve_scope(&self, remotes: &[String], repo_dir: Option<&Path>) -> ResolvedScope {
         let norm_remotes: Vec<String> = remotes.iter().map(|r| normalize_remote_url(r)).collect();
         let norm_dir = repo_dir.map(|d| {
@@ -443,7 +447,7 @@ impl Policy {
 
         ResolvedScope {
             scope_name: None,
-            identity: IdentityMode::Gh,
+            identity: IdentityMode::Auto,
             rule_ids: self.rule_order.clone(),
             matched_remotes: Vec::new(),
         }
@@ -660,7 +664,7 @@ fn normalize_dir_string(path: &Path) -> String {
 /// - `ssh://git@gitlab.corp.example:2222/team/app.git` -> `gitlab.corp.example/team/app`
 pub fn normalize_remote_url(raw: &str) -> String {
     let mut s = raw.trim().to_string();
-    for scheme in ["https://", "http://", "ssh://", "git://"] {
+    for scheme in ["https://", "http://", "ssh://", "git://", "file://"] {
         if let Some(rest) = s.strip_prefix(scheme) {
             s = rest.to_string();
             break;

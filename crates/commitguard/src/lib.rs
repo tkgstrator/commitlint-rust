@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod install;
 pub mod policy;
 pub mod provenance;
+pub mod provider;
 pub mod rules;
 pub mod util;
 pub mod wrapper;

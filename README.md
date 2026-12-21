@@ -5,7 +5,7 @@ Two independent Rust crates separate message linting from Git identity enforceme
 | Package / command | Responsibility | Runtime dependencies |
 | --- | --- | --- |
 | `commitlint-rust` / `commitlint` | All 38 Commitlint 21.2.3 message rules | None for stdin/explicit files; Git for history/edit lookup and enabled trailer-exists |
-| `commitguard` / `commitguard` | gh identity, attribution, hooks, outgoing history and setup | Git and authenticated gh; OS shell for hooks |
+| `commitguard` / `commitguard` | gh / glab identity, attribution, hooks, outgoing history and setup | Git and authenticated gh (GitHub) or glab (any other host); OS shell for hooks |
 
 `commitguard` embeds the lint library at build time, so it does not require an installed `commitlint` command. `gh-commit-guard` remains a compatible executable entry point. Cargo/Rust, Bun, Python and JavaScript dependencies are development tools only.
 
@@ -331,10 +331,27 @@ See [the approved profile](docs/superpowers/specs/2026-10-08-immutable-origin-pr
 
 ## Generic content rules, scopes, `scan`, and `audit`
 
+### Which account is checked
+
+No configuration is needed to pick the account. The host of the repository's `origin` decides, together with the hosts `gh` is logged in to; the rules file below is only an optional override:
+
+| `origin` host | Identity checked against | Commit message policy |
+| --- | --- | --- |
+| `github.com` (and `*.github.com`, such as `ssh.github.com`) | the `gh` account (`<id>+<login>@users.noreply.github.com`) | ASCII Conventional Commits |
+| any other host that `gh` is **not** logged in to (GitLab) | the `glab` account on that host: author and committer **emails** must equal its `commit_email`, else its profile `email`, resolved with `glab api --hostname <host> user` | none (Japanese messages are fine) |
+| any other host that `gh` **is** logged in to (GitHub Enterprise) | refused: only `github.com` accounts can be verified. Give the host a scope with an explicit `"identity"` | not reached |
+| no remote with a host (`git init`, a local bare remote, `file://`) | the `gh` account, as before | ASCII Conventional Commits |
+
+Whether `gh` is logged in to a host is read from its local credential store (`gh auth token --hostname <host>`, output discarded). That never contacts a server, unlike `gh auth status`, and it is not asked for `github.com`.
+
+Hooks (`pre-commit`, `commit-msg`, `pre-push`) all apply it; `pre-push` uses the push destination's host and checks the raw author and committer of every outgoing commit, so a commit made with `--no-verify` is still caught. Names are not compared. It fails closed: a missing `glab`/`gh`, an unauthenticated host, or an account without an email refuses the commit or push, and diagnostics never echo an email address or host.
+
+The GitLab account is asked of the server once and then kept, like the `gh` one, in the private identity cache (`$XDG_STATE_HOME/commitguard`, mode 0600). The entry is bound to the host, the `glab` binary and a hash of the token `glab` holds for that host (`glab config get token --host <host>`; the token itself is never stored), so another account or a rotated token never reuses it. Commits and pushes read the cache without contacting the server, including while offline. Run `commitguard --strict gitlab-account <host>` to ask again and replace the entry, for example after the commit email was changed on GitLab. Accounts without a usable email are not cached.
+
 CommitGuard can optionally load an external, user-owned JSON policy file (`~/.config/commitguard/rules.json`, `COMMITGUARD_RULES`, `COMMITGUARD_RULES_JSON`, or `--rules` / `--rules-env`) to enforce generic content/path/identity rules and repository scopes without hardcoding any user-specific patterns into repositories.
 
 - **Scopes (`scopes`)** match normalized remote URLs (`remotes`) or directory prefixes (`gitdirs`). First match wins. Setting `"identity": "passthrough"` lets non-GitHub repositories (such as a separate corporate Git host) coexist on the same workstation while still enforcing `"identity": "gh"` and content rules on personal GitHub repositories.
-- **`"identity": "gitlab"`** checks a GitLab host instead of `gh`: the author and committer **emails** must equal the `commit_email` (else the profile `email`) of the account `glab` is authenticated as on the repository's host, resolved with `glab api --hostname <host> user`. Only the identity is checked (names are not compared and there is no commit message policy, so Japanese messages are fine). It applies to `pre-commit`, `commit-msg` and `pre-push`. It fails closed: a missing `glab`, an unauthenticated host, or an account without an email refuses the commit or push. Diagnostics never echo an email address or host.
+- **`"identity"`** is optional and defaults to `"auto"`. `auto` follows the domain of the repository's `origin` with no configuration (see *Which account is checked*); the explicit values override that choice for the scope: `"gh"` always checks the `github.com` `gh` account, `"gitlab"` always checks the `glab` account, `"passthrough"` checks no identity.
 - **Rules (`rules`)** match `literal`, `regex`, or `glob` patterns across `targets` (`author`, `committer`, `message`, `diff`, `path`, `pr`), with optional `allow_paths` and `allow_repos` exemptions.
 - **Redacted diagnostics**: violations report only `rule_id`, `target`, and `location` and never echo matched sensitive text into terminal or CI logs.
 - **Hooks**: when a rules file is present, `pre-commit` inspects staged paths and diffs, `commit-msg` inspects messages, and `pre-push` inspects outgoing commits.

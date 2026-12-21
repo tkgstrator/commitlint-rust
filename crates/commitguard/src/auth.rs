@@ -38,7 +38,7 @@ struct Context {
     fingerprint: String,
     token: String,
 }
-fn hash_fields(fields: &[&[u8]]) -> String {
+pub(crate) fn hash_fields(fields: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for field in fields {
         h.update((field.len() as u64).to_be_bytes());
@@ -46,7 +46,7 @@ fn hash_fields(fields: &[&[u8]]) -> String {
     }
     format!("{:x}", h.finalize())
 }
-fn path_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn path_bytes(path: &Path) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -72,7 +72,7 @@ fn context(tools: &Tools) -> Result<Context> {
     )?;
     if output.code != 0 || output.stdout.len() > 65536 {
         return Err(
-            "local gh credential unavailable; run --strict account after authenticating".into(),
+            "local gh credential unavailable; run `gh auth login`, then `commitguard --strict account`".into(),
         );
     }
     let token = std::str::from_utf8(&output.stdout)
@@ -229,8 +229,9 @@ fn private_dir(create: bool) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn read_cache(context: &Context) -> Result<Identity> {
-    let path = private_dir(false)?.join(format!("{}.json", context.fingerprint));
+/// Contents of `<private state dir>/<name>`, which must be a private regular file of at most 16 KiB.
+pub(crate) fn read_private(name: &str) -> Result<Vec<u8>> {
+    let path = private_dir(false)?.join(name);
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -262,6 +263,10 @@ fn read_cache(context: &Context) -> Result<Identity> {
     if bytes.len() > 16384 {
         return Err("oversized identity cache".into());
     }
+    Ok(bytes)
+}
+fn read_cache(context: &Context) -> Result<Identity> {
+    let bytes = read_private(&format!("{}.json", context.fingerprint))?;
     let record: Cache = serde_json::from_slice(&bytes)
         .map_err(|_| "invalid identity cache; run --strict account")?;
     if record.schema != 1
@@ -296,6 +301,16 @@ fn write_cache(ctx: &Context, identity: &Identity) -> Result<()> {
         id,
         verified_at: now.as_secs(),
     };
+    write_private(
+        &format!("{}.json", ctx.fingerprint),
+        &serde_json::to_vec(&cache).map_err(|_| "cannot serialize identity cache")?,
+    )
+}
+/// Atomically publishes `bytes` as `<private state dir>/<name>` (mode 0600, directory 0700).
+pub(crate) fn write_private(name: &str, bytes: &[u8]) -> Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock unavailable")?;
     let dir = private_dir(true)?;
     let temp = dir.join(format!(".tmp-{}-{}", std::process::id(), now.as_nanos()));
     let result = (|| {
@@ -309,13 +324,12 @@ fn write_cache(ctx: &Context, identity: &Identity) -> Result<()> {
         let mut file = options
             .open(&temp)
             .map_err(|_| "cannot create private identity cache")?;
-        file.write_all(&serde_json::to_vec(&cache).map_err(|_| "cannot serialize identity cache")?)
+        file.write_all(bytes)
             .map_err(|_| "cannot write identity cache")?;
         file.sync_all()
             .map_err(|_| "cannot synchronize identity cache")?;
         check_ancestors(&dir)?;
-        fs::rename(&temp, dir.join(format!("{}.json", ctx.fingerprint)))
-            .map_err(|_| "cannot publish identity cache")?;
+        fs::rename(&temp, dir.join(name)).map_err(|_| "cannot publish identity cache")?;
         File::open(&dir)
             .and_then(|f| f.sync_all())
             .map_err(|_| "cannot synchronize identity directory")?;

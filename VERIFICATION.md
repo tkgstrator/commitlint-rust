@@ -55,3 +55,9 @@ Before release preparation, macOS ARM64 passed 311 Rust tests (three subprocess 
 ## v0.4.0 source validation
 
 Before release preparation, macOS ARM64 passed `cargo test -p commitguard --locked` (19 suites, 0 failed), rustfmt and Clippy with `-D warnings`. The `gh`/`glab` choice from the `origin` host and the GitLab account cache are covered by 16 integration tests in `tests/gitlab_identity.rs`; the main decisions (the provider choice, `gh` login detection, cache reuse, the token binding and the `--strict` refresh) were each mutation-checked by breaking them and confirming a test fails. `glab` and `gh` are stubs in those tests: no run against a real GitLab instance is claimed, and `glab config get token --host` was observed only on `glab 1.119.0`. GitHub Enterprise hosts are refused rather than verified. The release PR and tag workflows provide native verification and fresh binaries for all four supported targets. Host activation remains a separate explicit upgrade after published asset verification.
+
+## v0.5.0 source validation
+
+Before release preparation, 248 CommitGuard tests passed on macOS. The 17 integration tests in `crates/commitguard/tests/gitlab_identity.rs` use a stubbed `glab` to cover fresh and offline account lookups with and without a username, credential changes and a strict refresh after a username and email change.
+
+In the separate `commitlint-rust` package, `timeout_cleans_owned_process_group` in `tests/trailer_runtime.rs` failed on macOS. The same test also failed on an unmodified v0.4.0 checkout.

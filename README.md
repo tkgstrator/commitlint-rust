@@ -348,6 +348,8 @@ Hooks (`pre-commit`, `commit-msg`, `pre-push`) all apply it; `pre-push` uses the
 
 The GitLab account is asked of the server once and then kept, like the `gh` one, in the private identity cache (`$XDG_STATE_HOME/commitguard`, mode 0600). The entry is bound to the host, the `glab` binary and a hash of the token `glab` holds for that host (`glab config get token --host <host>`; the token itself is never stored), so another account or a rotated token never reuses it. Commits and pushes read the cache without contacting the server, including while offline. Run `commitguard --strict gitlab-account <host>` to ask again and replace the entry, for example after the commit email was changed on GitLab. Accounts without a usable email are not cached.
 
+`commitguard gitlab-account <host>` prints JSON with `host`, `email` and, when available, `login` from the GitLab account’s `username`. Only the email is checked by hooks. Older cache entries remain usable offline and omit `login`. Run `commitguard --strict gitlab-account <host>` once to refresh them.
+
 CommitGuard can optionally load an external, user-owned JSON policy file (`~/.config/commitguard/rules.json`, `COMMITGUARD_RULES`, `COMMITGUARD_RULES_JSON`, or `--rules` / `--rules-env`) to enforce generic content/path/identity rules and repository scopes without hardcoding any user-specific patterns into repositories.
 
 - **Scopes (`scopes`)** match normalized remote URLs (`remotes`) or directory prefixes (`gitdirs`). First match wins. Setting `"identity": "passthrough"` lets non-GitHub repositories (such as a separate corporate Git host) coexist on the same workstation while still enforcing `"identity": "gh"` and content rules on personal GitHub repositories.

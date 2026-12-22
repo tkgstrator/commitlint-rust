@@ -28,10 +28,20 @@ fn valid_email(value: &str) -> bool {
         && !value.contains(|c: char| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
 }
 
+#[derive(Serialize)]
+struct Account {
+    host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<String>,
+    email: String,
+}
+
 /// The email GitLab attributes commits to: `commit_email`, else the profile `email`.
 pub fn parse_commit_email(bytes: &[u8]) -> Result<String> {
-    let user: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "invalid glab account response")?;
+    commit_email(&serde_json::from_slice(bytes).map_err(|_| "invalid glab account response")?)
+}
+
+fn commit_email(user: &serde_json::Value) -> Result<String> {
     ["commit_email", "email"]
         .into_iter()
         .filter_map(|key| user.get(key).and_then(|v| v.as_str()))
@@ -44,6 +54,23 @@ pub fn parse_commit_email(bytes: &[u8]) -> Result<String> {
              `commitguard --strict gitlab-account <host>`"
                 .into()
         })
+}
+
+fn parse_account(host: &str, bytes: &[u8]) -> Result<Account> {
+    let user: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "invalid glab account response")?;
+    let email = commit_email(&user)?;
+    let login = user
+        .get("username")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(Account {
+        host: host.to_owned(),
+        login,
+        email,
+    })
 }
 
 const GLAB_ENV: [(&str, Option<&str>); 4] = [
@@ -96,6 +123,8 @@ struct Cache {
     hostname: String,
     context: String,
     email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<String>,
     verified_at: u64,
 }
 
@@ -103,7 +132,7 @@ fn cache_name(context: &Context) -> String {
     format!("gitlab-{}.json", context.fingerprint)
 }
 
-fn read_cache(context: &Context, host: &str) -> Result<String> {
+fn read_cache(context: &Context, host: &str) -> Result<Account> {
     let record: Cache = serde_json::from_slice(&auth::read_private(&cache_name(context))?)
         .map_err(|_| "invalid GitLab account cache")?;
     if record.schema != 1
@@ -114,19 +143,24 @@ fn read_cache(context: &Context, host: &str) -> Result<String> {
     {
         return Err("invalid GitLab account cache binding".into());
     }
-    Ok(record.email)
+    Ok(Account {
+        host: record.hostname,
+        login: record.login,
+        email: record.email,
+    })
 }
 
-fn write_cache(context: &Context, host: &str, email: &str) -> Result<()> {
+fn write_cache(context: &Context, account: &Account) -> Result<()> {
     let verified_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock unavailable")?
         .as_secs();
     let record = Cache {
         schema: 1,
-        hostname: host.to_string(),
+        hostname: account.host.clone(),
         context: context.fingerprint.clone(),
-        email: email.to_string(),
+        email: account.email.clone(),
+        login: account.login.clone(),
         verified_at,
     };
     auth::write_private(
@@ -136,7 +170,7 @@ fn write_cache(context: &Context, host: &str, email: &str) -> Result<()> {
 }
 
 /// Asks the server (`glab api user`) for the commit email of the account `glab` is authenticated as on `host`.
-fn fetch_email(glab: &Path, host: &str) -> Result<String> {
+fn fetch_account(glab: &Path, host: &str) -> Result<Account> {
     let output = util::capture_env_bounded(
         glab,
         &["api", "--hostname", host, "user"].map(str::to_string),
@@ -152,12 +186,16 @@ fn fetch_email(glab: &Path, host: &str) -> Result<String> {
                 .into(),
         );
     }
-    parse_commit_email(&output.stdout)
+    parse_account(host, &output.stdout)
 }
 
 /// Commit email of the account `glab` is authenticated as on `host`. Served from the credential-bound cache; the
 /// server is asked only on the first use of a credential, or when `--strict` demands a fresh answer.
 pub fn account_email(host: &str) -> Result<String> {
+    Ok(account(host)?.email)
+}
+
+fn account(host: &str) -> Result<Account> {
     let glab = util::find_tool("glab").map_err(|_| {
         "glab is required for repositories not on github.com but was not found; install glab \
              and run `glab auth login --hostname <host>`"
@@ -165,16 +203,16 @@ pub fn account_email(host: &str) -> Result<String> {
     })?;
     let ctx = context(&glab, host)?;
     if !auth::is_strict()
-        && let Ok(email) = read_cache(&ctx, host)
+        && let Ok(account) = read_cache(&ctx, host)
     {
-        return Ok(email);
+        return Ok(account);
     }
-    let email = fetch_email(&glab, host)?;
+    let account = fetch_account(&glab, host)?;
     if context(&glab, host)?.fingerprint != ctx.fingerprint {
         return Err("local credential changed during verification".into());
     }
-    write_cache(&ctx, host, &email)?;
-    Ok(email)
+    write_cache(&ctx, &account)?;
+    Ok(account)
 }
 
 /// `commitguard [--strict] gitlab-account HOST`: makes sure the account of `HOST` is cached (asking the server
@@ -185,8 +223,7 @@ pub fn run_account(args: &[String]) -> Result<()> {
     };
     let host = provider::host_of(&format!("{}/x", host.trim().to_ascii_lowercase()))
         .ok_or("invalid GitLab host")?;
-    let email = account_email(&host)?;
-    println!("{}", serde_json::json!({ "host": host, "email": email }));
+    println!("{}", serde_json::json!(account(&host)?));
     Ok(())
 }
 

@@ -496,6 +496,34 @@ fn a_different_token_does_not_reuse_the_cached_account() {
 }
 
 #[test]
+fn gitlab_account_reports_optional_login_online_and_offline() {
+    let f = Fixture::new();
+    accepted(f.canonical_install(&[]));
+    let repo = f.repo("account");
+    let args = ["gitlab-account", "GitLab.Corp.Example"];
+    let read = || {
+        let out = cli(&f, &repo, &args);
+        accepted(out.clone());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let legacy = serde_json::json!({"host": "gitlab.corp.example", "email": EMAIL});
+    install_glab(&f, r#"echo '{"email":"alice@corp.example"}'; exit 0;"#);
+    assert_eq!(read(), legacy);
+    install_glab(&f, "exit 1;");
+    assert_eq!(read(), legacy);
+    assert_eq!(glab_answers(&f), 1);
+
+    set_glab_token(&f, "token-b");
+    glab_ok(&f);
+    let current =
+        serde_json::json!({"host": "gitlab.corp.example", "login": "alice", "email": EMAIL});
+    assert_eq!(read(), current);
+    install_glab(&f, "exit 1;");
+    assert_eq!(read(), current);
+    assert_eq!(glab_answers(&f), 2);
+}
+
+#[test]
 fn strict_gitlab_account_refreshes_a_changed_email() {
     let f = Fixture::new();
     accepted(f.canonical_install(&[]));
@@ -504,7 +532,10 @@ fn strict_gitlab_account_refreshes_a_changed_email() {
     accepted(f.guarded(&["commit", "-m", "one"], &repo, &identity(EMAIL)));
 
     // The commit email is changed on GitLab. The cache keeps answering with the old one until it is refreshed.
-    install_glab(&f, &glab_account("new@corp.example"));
+    install_glab(
+        &f,
+        r#"echo '{"username":"renamed","commit_email":"new@corp.example"}'; exit 0;"#,
+    );
     refused(f.guarded(
         &["commit", "--allow-empty", "-m", "two"],
         &repo,
@@ -518,7 +549,11 @@ fn strict_gitlab_account_refreshes_a_changed_email() {
         &["--strict", "gitlab-account", "gitlab.corp.example"],
     );
     accepted(out.clone());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("new@corp.example"));
+    let expected = serde_json::json!({"host":"gitlab.corp.example","login":"renamed","email":"new@corp.example"});
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        expected
+    );
     assert_eq!(glab_answers(&f), 2);
     accepted(f.guarded(
         &["commit", "--allow-empty", "-m", "three"],
@@ -534,7 +569,8 @@ fn strict_gitlab_account_refreshes_a_changed_email() {
 
     // Without --strict the command only reports the cached account.
     let again = cli(&f, &repo, &["gitlab-account", "gitlab.corp.example"]);
-    accepted(again);
+    accepted(again.clone());
+    assert_eq!(again.stdout, out.stdout);
     assert_eq!(glab_answers(&f), 2);
     refused(cli(&f, &repo, &["gitlab-account"]));
     refused(cli(&f, &repo, &["gitlab-account", "not a host"]));

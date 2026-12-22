@@ -1,28 +1,28 @@
 class Commitlint < Formula
   desc "Native Conventional Commits message checker"
   homepage "https://github.com/tkgstrator/commitlint-rust"
-  version "0.3.0"
+  version "0.5.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.3.0/commitlint-only-aarch64-apple-darwin.tar.gz"
-      sha256 "f4a17ae472ed6b09c42dd9b7f709102d213b34cb1366dbf9c11a6857e218d5e1"
+      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.5.0/commitlint-only-aarch64-apple-darwin.tar.gz"
+      sha256 "4556644771a8e2ee067f5dbb27c914f56a5d434e9d6a4c81bf9c977921ab429b"
     end
     on_intel do
-      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.3.0/commitlint-only-x86_64-apple-darwin.tar.gz"
-      sha256 "40488b357a7bb4f693039c50d3a0b197973ac0bcefe6879e9542a9f1d415cdf9"
+      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.5.0/commitlint-only-x86_64-apple-darwin.tar.gz"
+      sha256 "1877458d82e155f76012436549091793b11d891cde6c7f326f2a059a456a276e"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.3.0/commitlint-only-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "a42bd4830ceafc1704681e74b5bb10e784d2af6450e767f3e5245a2812dfddbe"
+      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.5.0/commitlint-only-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "105ba1034ebb12241ea46153be5a5c751ccedf707c9a821d5ce7cc07c7569fca"
     end
     on_intel do
-      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.3.0/commitlint-only-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "b1b5321009a45b49c615d3eeed6cd1dab890ed0450dd8949f47198b727aff0dc"
+      url "https://github.com/tkgstrator/commitlint-rust/releases/download/v0.5.0/commitlint-only-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "56588371eae1012f76eefc4d80ad5d10c2c8108c47b1740b5c79524ee78f6beb"
     end
   end
 

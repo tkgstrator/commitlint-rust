@@ -239,11 +239,26 @@ fn check_ref(git: &Path, reference: &str) -> Result<bool> {
     .code
         == 0)
 }
-pub fn pre_push_sources(git: &Path, payload: &[u8]) -> Result<Vec<Source>> {
-    let input = text(payload)?;
-    let mut sources = Vec::new();
+/// One structurally valid update line from Git's `pre-push` input, deletions included.
+pub struct PrePushLine {
+    pub reference: String,
+    pub oid: String,
+    pub destination: String,
+    pub old: String,
+}
+impl PrePushLine {
+    pub fn is_deletion(&self) -> bool {
+        zero_oid(&self.oid)
+    }
+}
+fn zero_oid(oid: &str) -> bool {
+    oid.bytes().all(|b| b == b'0')
+}
+/// Checks only the shape of the input; no object has to exist locally.
+pub fn parse_pre_push_lines(git: &Path, payload: &[u8]) -> Result<Vec<PrePushLine>> {
+    let mut lines = Vec::new();
     let mut destinations = BTreeSet::new();
-    for line in input.split_terminator('\n') {
+    for line in text(payload)?.split_terminator('\n') {
         let fields: Vec<_> = line.split(' ').collect();
         if fields.len() != 4 {
             return Err("malformed pre-push update".into());
@@ -257,12 +272,78 @@ pub fn pre_push_sources(git: &Path, payload: &[u8]) -> Result<Vec<Source>> {
         {
             return Err("malformed pre-push ref/OID update".into());
         }
-        if oid.bytes().all(|b| b == b'0') {
-            if reference != "(delete)" {
-                return Err("invalid pre-push deletion".into());
-            }
-            continue;
+        if zero_oid(oid) != (reference == "(delete)") {
+            return Err("invalid pre-push deletion".into());
         }
+        lines.push(PrePushLine {
+            reference: reference.into(),
+            oid: oid.into(),
+            destination: destination.into(),
+            old: old.into(),
+        });
+    }
+    Ok(lines)
+}
+/// The short branch name when `destination` is a branch covered by `patterns` (case-sensitive names or globs).
+pub fn matching_protected_branch<'a>(destination: &'a str, patterns: &[String]) -> Option<&'a str> {
+    let branch = destination.strip_prefix("refs/heads/")?;
+    patterns
+        .iter()
+        .any(|pattern| crate::rules::glob_match(pattern, branch))
+        .then_some(branch)
+}
+/// Refuses the whole push when any line updates, creates or deletes a protected branch.
+pub fn check_protected_branches(lines: &[PrePushLine], patterns: &[String]) -> Result<()> {
+    let mut blocked: Vec<&str> = Vec::new();
+    let (mut pushes, mut deletions) = (false, false);
+    for line in lines {
+        let Some(branch) = matching_protected_branch(&line.destination, patterns) else {
+            continue;
+        };
+        if line.is_deletion() {
+            deletions = true;
+        } else {
+            pushes = true;
+        }
+        if !blocked.contains(&branch) {
+            blocked.push(branch);
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let noun = if blocked.len() == 1 {
+        "branch"
+    } else {
+        "branches"
+    };
+    let names = blocked
+        .iter()
+        .map(|branch| format!("'{branch}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (action, advice) = match (pushes, deletions) {
+        (true, true) => (
+            "direct push/deletion of",
+            "create a feature/fix branch and open a Pull Request instead",
+        ),
+        (false, _) => (
+            "deleting",
+            "protected branches cannot be deleted via direct push",
+        ),
+        (true, false) => (
+            "direct push to",
+            "create a feature/fix branch and open a Pull Request instead",
+        ),
+    };
+    Err(format!(
+        "{action} protected {noun} {names} is blocked; {advice}"
+    ))
+}
+pub fn pre_push_sources_from_lines(git: &Path, lines: &[PrePushLine]) -> Result<Vec<Source>> {
+    let mut sources = Vec::new();
+    for line in lines.iter().filter(|line| !line.is_deletion()) {
+        let (reference, oid) = (line.reference.as_str(), line.oid.as_str());
         // Git can pass a rev-expression such as HEAD~1 as the source label.
         // The immutable supplied OID remains authoritative; never resolve this
         // label during validation, because its ref may already have moved.
@@ -277,7 +358,7 @@ pub fn pre_push_sources(git: &Path, payload: &[u8]) -> Result<Vec<Source>> {
         if oid_valid(reference) && reference != oid {
             return Err("pre-push source identifier mismatch".into());
         }
-        if !old.bytes().all(|b| b == b'0') && resolve_commit(git, old)?.is_none() {
+        if !zero_oid(&line.old) && resolve_commit(git, &line.old)?.is_none() {
             return Err("remote base missing locally; fetch before pushing".into());
         }
         // Peel the immutable object Git supplied, not a concurrently moved ref.
@@ -285,10 +366,13 @@ pub fn pre_push_sources(git: &Path, payload: &[u8]) -> Result<Vec<Source>> {
         sources.push(Source {
             reference: reference.into(),
             oid: oid.into(),
-            destination: Some(destination.into()),
+            destination: Some(line.destination.clone()),
         });
     }
     Ok(sources)
+}
+pub fn pre_push_sources(git: &Path, payload: &[u8]) -> Result<Vec<Source>> {
+    pre_push_sources_from_lines(git, &parse_pre_push_lines(git, payload)?)
 }
 pub fn outgoing_at(git: &Path, urls: &[String], sources: Vec<Source>) -> Result<Outgoing> {
     history_safety(git)?;
@@ -366,6 +450,20 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
     let tools = tools(Some(cfg))?;
     let policy = Policy::load_optional(None, None)?;
     let url = &args[1];
+    // The policy above may come from the environment of this one command, so the protected list is taken only
+    // from the user's rules file or the guard configuration.
+    let protected_branches = Policy::load_user_file()?
+        .and_then(|policy| {
+            let root = crate::rules::repo_root(&tools.git);
+            policy
+                .resolve_scope(std::slice::from_ref(url), root.as_deref())
+                .protected_branches
+        })
+        .unwrap_or_else(|| cfg.protected_branches.clone());
+    // Decided from the ref names alone, before any account, network or object lookup, so it also covers
+    // passthrough scopes and works offline.
+    let lines = parse_pre_push_lines(&tools.git, payload)?;
+    check_protected_branches(&lines, &protected_branches)?;
     let checks = Checks::of_destination(&tools, policy.as_ref(), url, IdentityMode::Auto)?;
     if checks.is_empty() {
         return Ok(());
@@ -373,7 +471,7 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
     let report = outgoing_at(
         &tools.git,
         std::slice::from_ref(url),
-        pre_push_sources(&tools.git, payload)?,
+        pre_push_sources_from_lines(&tools.git, &lines)?,
     )?;
     let expected = checks.expected(|| strict_account(&tools))?;
     for oid in &report.checked {
@@ -564,7 +662,7 @@ pub fn check(mode: &str, args: &[String], cfg: Option<&Config>) -> Result<()> {
                 .map_err(|_| "cannot read pre-push updates")?;
             let expected;
             (report, expected) = check_destinations(&tools, policy, args, |checked| {
-                // Like the hook, an unchecked destination does not inspect the updates.
+                // An unchecked destination does not inspect the updates; protected branches are the hook's concern.
                 if checked {
                     pre_push_sources(&tools.git, &payload)
                 } else {
@@ -646,5 +744,146 @@ mod tests {
         }
         let raw = format!("tree abc\r\nauthor {value}\r\ncommitter {value}\r\n\nfix: valid\n");
         assert!(validate_commit_bytes("fixture", raw.as_bytes(), &identity).is_err());
+    }
+    #[cfg(unix)]
+    fn test_git() -> PathBuf {
+        std::env::var_os("TEST_REAL_GIT").map_or_else(|| "/usr/bin/git".into(), PathBuf::from)
+    }
+    fn push_line(destination: &str) -> PrePushLine {
+        PrePushLine {
+            reference: "refs/heads/feat".into(),
+            oid: "a".repeat(40),
+            destination: destination.into(),
+            old: "0".repeat(40),
+        }
+    }
+    fn delete_line(destination: &str) -> PrePushLine {
+        PrePushLine {
+            reference: "(delete)".into(),
+            oid: "0".repeat(40),
+            destination: destination.into(),
+            old: "b".repeat(40),
+        }
+    }
+    #[test]
+    fn protected_branch_matching_is_exact_glob_and_heads_only() {
+        let defaults = crate::default_protected_branches();
+        for branch in ["master", "main", "develop"] {
+            let destination = format!("refs/heads/{branch}");
+            assert_eq!(
+                matching_protected_branch(&destination, &defaults),
+                Some(branch)
+            );
+        }
+        for destination in [
+            "refs/heads/Main",
+            "refs/heads/feat/main",
+            "refs/heads/main/sub",
+            "refs/heads/mainline",
+            "refs/heads/refs/heads/main",
+            "refs/tags/main",
+            "refs/notes/main",
+            "refs/remotes/origin/main",
+            "main",
+        ] {
+            assert_eq!(
+                matching_protected_branch(destination, &defaults),
+                None,
+                "{destination}"
+            );
+        }
+        let globs = ["release/*".to_string(), "hotfix/**".to_string()];
+        assert_eq!(
+            matching_protected_branch("refs/heads/release/v1", &globs),
+            Some("release/v1")
+        );
+        assert_eq!(
+            matching_protected_branch("refs/heads/release/v1/rc", &globs),
+            None
+        );
+        assert_eq!(
+            matching_protected_branch("refs/heads/hotfix/a/b", &globs),
+            Some("hotfix/a/b")
+        );
+        assert_eq!(matching_protected_branch("refs/heads/main", &globs), None);
+        assert_eq!(matching_protected_branch("refs/heads/main", &[]), None);
+    }
+    #[test]
+    fn protected_branch_messages_cover_every_combination() {
+        let defaults = crate::default_protected_branches();
+        let check = |lines: &[PrePushLine]| check_protected_branches(lines, &defaults);
+        assert!(check(&[]).is_ok());
+        assert!(check(&[push_line("refs/heads/feat"), delete_line("refs/heads/old")]).is_ok());
+        for (lines, expected) in [
+            (
+                vec![push_line("refs/heads/feat"), push_line("refs/heads/main")],
+                "direct push to protected branch 'main' is blocked; create a feature/fix branch and open a Pull Request instead",
+            ),
+            (
+                vec![delete_line("refs/heads/main")],
+                "deleting protected branch 'main' is blocked; protected branches cannot be deleted via direct push",
+            ),
+            (
+                vec![
+                    push_line("refs/heads/main"),
+                    push_line("refs/heads/develop"),
+                    push_line("refs/heads/main"),
+                ],
+                "direct push to protected branches 'main', 'develop' is blocked; create a feature/fix branch and open a Pull Request instead",
+            ),
+            (
+                vec![
+                    delete_line("refs/heads/master"),
+                    delete_line("refs/heads/main"),
+                ],
+                "deleting protected branches 'master', 'main' is blocked; protected branches cannot be deleted via direct push",
+            ),
+            (
+                vec![
+                    delete_line("refs/heads/develop"),
+                    push_line("refs/heads/main"),
+                ],
+                "direct push/deletion of protected branches 'develop', 'main' is blocked; create a feature/fix branch and open a Pull Request instead",
+            ),
+        ] {
+            assert_eq!(check(&lines).unwrap_err(), expected);
+        }
+        assert!(check_protected_branches(&[push_line("refs/heads/main")], &[]).is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pre_push_parsing_keeps_deletions_and_structural_validation() {
+        let git = test_git();
+        let (a, b, zero) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+        let parse = |payload: String| parse_pre_push_lines(&git, payload.as_bytes());
+        let lines = parse(format!(
+            "HEAD~1 {a} refs/heads/feat {zero}\n(delete) {zero} refs/heads/main {b}\n"
+        ))
+        .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].is_deletion() && lines[1].is_deletion());
+        assert_eq!(lines[1].destination, "refs/heads/main");
+        // Deletions never become outgoing sources.
+        assert!(
+            pre_push_sources_from_lines(&git, &lines[1..])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse(String::new()).unwrap().is_empty());
+        let wide = "a".repeat(64);
+        assert!(parse(format!("x {wide} refs/heads/x {}\n", "0".repeat(64))).is_ok());
+        for malformed in [
+            format!("x {a} refs/heads/x\n"),
+            format!("x {a} refs/heads/x {zero} extra\n"),
+            format!("x {} refs/heads/x {zero}\n", "A".repeat(40)),
+            format!("x {wide} refs/heads/x {zero}\n"),
+            format!("x {a} main {zero}\n"),
+            format!("x {a} refs/heads/a..b {zero}\n"),
+            format!("x {a} refs/heads/x {zero}\ny {b} refs/heads/x {zero}\n"),
+            format!("x {zero} refs/heads/x {b}\n"),
+            format!("(delete) {a} refs/heads/x {b}\n"),
+        ] {
+            assert!(parse(malformed.clone()).is_err(), "{malformed}");
+        }
     }
 }

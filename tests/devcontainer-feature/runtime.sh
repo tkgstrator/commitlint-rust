@@ -164,13 +164,13 @@ unset GH_CONFIG_DIR
 "$native" init -q --bare "$fixture/remote.git"
 git remote add origin "$fixture/remote.git"
 TEST_AUTH=missing
-refuse git push origin HEAD:main
+refuse git push origin HEAD:refs/heads/feat/work
 grep -q 'gh-identity.*refused' "$fixture/error"
 TEST_AUTH=bot
-refuse git push origin HEAD:main
+refuse git push origin HEAD:refs/heads/feat/work
 grep -q 'gh-identity.*refused' "$fixture/error"
 TEST_AUTH=user
-git push origin HEAD:main
+git push origin HEAD:refs/heads/feat/work
 echo 'PASS actual push authentication rejects missing/bot accounts'
 /bin/bash -lc 'command -v git' | grep -Eq 'commitguard/bin/git|gh-commit-identity/guard/bin/git'
 echo 'PASS login and nonlogin shells resolve guarded Git'

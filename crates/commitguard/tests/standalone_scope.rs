@@ -202,8 +202,12 @@ fn standalone_push_and_the_real_push_agree() {
     accepted(s.f.canonical_install(&[]));
     let both = |ok: bool| {
         let standalone = s.run(&["push", "origin", "main"], &NO_GH);
-        let hook =
-            s.f.guarded(&["push", "--dry-run", "origin", "main"], &s.repo, &NO_GH);
+        // The hook also refuses protected branches, which the standalone checker does not cover.
+        let hook = s.f.guarded(
+            &["push", "--dry-run", "origin", "main:feat/work"],
+            &s.repo,
+            &NO_GH,
+        );
         for output in [standalone, hook] {
             if ok {
                 accepted(output)

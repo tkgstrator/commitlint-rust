@@ -66,6 +66,8 @@ struct RawScope {
     identity: IdentityMode,
     #[serde(default)]
     rules: Vec<String>,
+    #[serde(default)]
+    protected_branches: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -225,6 +227,7 @@ pub struct CompiledScope {
     pub gitdirs: Vec<String>,
     pub identity: IdentityMode,
     pub rule_ids: Vec<String>,
+    pub protected_branches: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +244,8 @@ pub struct ResolvedScope {
     pub rule_ids: Vec<String>,
     /// Normalized remotes of the repository that matched the scope; the GitLab host is read from these first.
     pub matched_remotes: Vec<String>,
+    /// Overrides the guard configuration's protected branches; `Some` of an empty list protects none.
+    pub protected_branches: Option<Vec<String>>,
 }
 
 /// Redacted violation report: never stores or prints matched secret/PII text.
@@ -339,12 +344,17 @@ impl Policy {
                     ));
                 }
             }
+            if let Some(branches) = &s.protected_branches {
+                crate::validate_protected_branches(branches)
+                    .map_err(|error| format!("scope '{}': {error}", s.name))?;
+            }
             scopes.push(CompiledScope {
                 name: s.name,
                 remotes: s.remotes,
                 gitdirs: s.gitdirs,
                 identity: s.identity,
                 rule_ids: s.rules,
+                protected_branches: s.protected_branches,
             });
         }
 
@@ -385,6 +395,12 @@ impl Policy {
         {
             return Self::from_file(Path::new(&path)).map(Some);
         }
+        Self::load_user_file()
+    }
+
+    /// Loads only the user's `~/.config/commitguard/rules.json`, ignoring `COMMITGUARD_RULES_JSON` and
+    /// `COMMITGUARD_RULES`. Settings a single command must not be able to weaken are read from here.
+    pub fn load_user_file() -> Result<Option<Self>> {
         if let Some(default_path) = default_rules_path()
             && default_path.exists()
         {
@@ -441,6 +457,7 @@ impl Policy {
                     identity: scope.identity,
                     rule_ids: scope.rule_ids.clone(),
                     matched_remotes,
+                    protected_branches: scope.protected_branches.clone(),
                 };
             }
         }
@@ -450,6 +467,7 @@ impl Policy {
             identity: IdentityMode::Auto,
             rule_ids: self.rule_order.clone(),
             matched_remotes: Vec::new(),
+            protected_branches: None,
         }
     }
 
@@ -771,6 +789,7 @@ pub fn format_findings_error(findings: &[Finding]) -> String {
 }
 
 /// Glob matcher supporting `*` (non-slash), `**` (any path segments), and `?` (single non-slash).
+/// What follows `**/` starts a path segment, so `**/main` matches `main` and `a/main` but not `domain`.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -785,9 +804,10 @@ fn glob_dp(p: &[char], t: &[char], pi: usize, ti: usize, memo: &mut [Vec<Option<
     let ans = if pi == p.len() {
         ti == t.len()
     } else if p[pi] == '*' && pi + 1 < p.len() && p[pi + 1] == '*' {
-        // Handle `**/` matching zero or more directories
+        // Handle `**/` matching zero or more directories, ending only at a segment boundary
         if pi + 2 < p.len() && p[pi + 2] == '/' {
-            glob_dp(p, t, pi + 3, ti, memo) || (ti < t.len() && glob_dp(p, t, pi, ti + 1, memo))
+            ((ti == 0 || t[ti - 1] == '/') && glob_dp(p, t, pi + 3, ti, memo))
+                || (ti < t.len() && glob_dp(p, t, pi, ti + 1, memo))
         } else {
             glob_dp(p, t, pi + 2, ti, memo) || (ti < t.len() && glob_dp(p, t, pi, ti + 1, memo))
         }
@@ -884,6 +904,32 @@ mod tests {
     }
 
     #[test]
+    fn glob_double_star_slash_matches_only_at_segment_boundaries() {
+        for (pattern, matching, other) in [
+            (
+                "**/main",
+                &["main", "a/main", "a/b/main"][..],
+                &["domain", "a/domain", "a/b/domain", "main/a", "mainline"][..],
+            ),
+            (
+                "a/**/main",
+                &["a/main", "a/b/main", "a/b/c/main"],
+                &["a/domain", "a/b/domain", "amain", "b/main"],
+            ),
+            ("**/a/**/b", &["a/b", "x/a/y/b"], &["xa/b", "a/xb"]),
+            ("rel**/main", &["rel/main", "release/x/main"], &["relmain"]),
+            ("**/*", &["main", "a/b"], &[]),
+        ] {
+            for text in matching {
+                assert!(glob_match(pattern, text), "{pattern} vs {text}");
+            }
+            for text in other {
+                assert!(!glob_match(pattern, text), "{pattern} vs {text}");
+            }
+        }
+    }
+
+    #[test]
     fn resolves_scopes_with_remote_priority_over_work_dir() {
         let policy = sample_policy();
         let personal = policy.resolve_scope(
@@ -977,5 +1023,41 @@ diff --git a/src/client.ts b/src/client.ts
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scope_protected_branches_distinguish_absent_from_empty() {
+        let parse = |field: &str| {
+            Policy::parse_json(
+                format!(
+                    r#"{{"schema_version":1,"scopes":[{{"name":"s","remotes":["github.com/org/*"]{field}}}]}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        for (field, expected) in [
+            ("", None),
+            (r#","protected_branches":null"#, None),
+            (r#","protected_branches":[]"#, Some(vec![])),
+            (
+                r#","protected_branches":["trunk","release/*"]"#,
+                Some(vec!["trunk".to_string(), "release/*".to_string()]),
+            ),
+        ] {
+            let policy = parse(field).unwrap();
+            let hit = policy.resolve_scope(&["git@github.com:org/app.git".into()], None);
+            assert_eq!(hit.protected_branches, expected, "{field}");
+            // An unmatched repository always falls back to the guard configuration.
+            let miss = policy.resolve_scope(&["git@github.com:other/app.git".into()], None);
+            assert_eq!(miss.protected_branches, None, "{field}");
+        }
+        for invalid in [r#"["refs/heads/main"]"#, r#"["ok",""]"#, r#"["a b"]"#] {
+            let error = parse(&format!(r#","protected_branches":{invalid}"#)).unwrap_err();
+            assert!(
+                error.contains("scope 's'") && error.contains("invalid protected_branches["),
+                "{error}"
+            );
+        }
+        assert!(parse(r#","protected_branches":"main""#).is_err());
     }
 }

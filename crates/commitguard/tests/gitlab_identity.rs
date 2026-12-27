@@ -212,7 +212,10 @@ fn fails_closed_when_glab_is_missing_or_unauthenticated() {
 /// Runs the installed `pre-push` hook exactly as Git does: `<remote> <url>` arguments and one update line on stdin.
 fn run_pre_push(f: &Fixture, repo: &std::path::Path, url: &str, oid: &str) -> std::process::Output {
     let hook = f.guard_root().join("hooks/pre-push");
-    let payload = format!("refs/heads/main {oid} refs/heads/main {}\n", "0".repeat(40));
+    let payload = format!(
+        "refs/heads/main {oid} refs/heads/feat/work {}\n",
+        "0".repeat(40)
+    );
     f.command(&hook, &["origin", url], repo, &[], Some(payload.as_bytes()))
 }
 

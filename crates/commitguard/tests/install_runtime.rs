@@ -128,12 +128,12 @@ fn real_bare_push_preserves_existing_prepush_input_and_rejects_foreign_intermedi
             payload.display()
         ),
     );
-    accepted(f.guarded(&["push", "origin", "main:main"], &repo, &[]));
+    accepted(f.guarded(&["push", "origin", "main:feat/work"], &repo, &[]));
     let first = f.raw(&["rev-parse", "HEAD"], &repo, &[]);
     assert_eq!(
         fs::read_to_string(payload).unwrap(),
         format!(
-            "refs/heads/main {first} refs/heads/main {}\n",
+            "refs/heads/main {first} refs/heads/feat/work {}\n",
             "0".repeat(40)
         )
     );
@@ -151,8 +151,11 @@ fn real_bare_push_preserves_existing_prepush_input_and_rejects_foreign_intermedi
         &repo,
         &[],
     ));
-    refused(f.guarded(&["push", "origin", "main:main"], &repo, &[]));
-    assert_eq!(f.raw(&["rev-parse", "refs/heads/main"], &bare, &[]), first);
+    refused(f.guarded(&["push", "origin", "main:feat/work"], &repo, &[]));
+    assert_eq!(
+        f.raw(&["rev-parse", "refs/heads/feat/work"], &bare, &[]),
+        first
+    );
 }
 #[test]
 fn prior_global_and_local_hook_rejections_are_preserved() {
@@ -892,7 +895,7 @@ fn unchanged_invalid_own_wording_is_rejected_before_any_push_publication() {
     let bare = f.bare("ordinary pick remote");
     let url = bare.display().to_string();
     refused(f.cli(&["push", &url, "refs/heads/main"], &repo, &[], None));
-    refused(f.guarded(&["push", &url, "main:main"], &repo, &[]));
+    refused(f.guarded(&["push", &url, "main:feat/work"], &repo, &[]));
     assert_eq!(
         f.raw(&["for-each-ref", "--format=%(refname)"], &bare, &[]),
         ""

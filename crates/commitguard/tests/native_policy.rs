@@ -99,8 +99,15 @@ fn final_coauthor_exemption_applies_to_message_commit_and_outgoing_checks() {
         &[],
         None,
     ));
-    accepted(f.guarded(&["push", remote.to_str().unwrap(), "main"], &repo, &[]));
-    assert_eq!(f.raw(&["rev-parse", "refs/heads/main"], &remote, &[]), oid);
+    accepted(f.guarded(
+        &["push", remote.to_str().unwrap(), "main:feat/work"],
+        &repo,
+        &[],
+    ));
+    assert_eq!(
+        f.raw(&["rev-parse", "refs/heads/feat/work"], &remote, &[]),
+        oid
+    );
     let foreign = f.commit(&repo, &message, &[("GIT_COMMITTER_NAME", "foreign")]);
     refused(f.cli(&["commits", &foreign], &repo, &[], None));
     refused(f.cli(
@@ -405,7 +412,7 @@ fn source_sha256_actual_guarded_push_rejects_malformed_outgoing_then_publishes_v
     let base = f.commit(&repo, "feat: published base", &[]);
     let remote = f.bare("origin destination");
     let url = remote.to_str().unwrap();
-    f.raw(&["push", "-q", url, "main"], &repo, &[]);
+    f.raw(&["push", "-q", url, "main:feat/work"], &repo, &[]);
     let source = f.commit(&repo, "fix: outgoing canonical change", &[]);
     let raw = origin_test_raw(&f, &repo, &source);
     let digest = "0123456789abcdef".repeat(4);
@@ -413,13 +420,13 @@ fn source_sha256_actual_guarded_push_rejects_malformed_outgoing_then_publishes_v
     for (case, malformed) in malformed_origin_objects(&raw, &digest) {
         let oid = origin_test_object(&f, &repo, &malformed);
         f.raw(&["update-ref", "refs/heads/main", &oid], &repo, &[]);
-        let result = f.guarded(&["push", "-q", url, "main"], &repo, &[]);
+        let result = f.guarded(&["push", "-q", url, "main:feat/work"], &repo, &[]);
         assert!(
             !result.status.success(),
             "pushed malformed source-sha256 case: {case}"
         );
         assert_eq!(
-            f.raw(&["rev-parse", "refs/heads/main"], &remote, &[]),
+            f.raw(&["rev-parse", "refs/heads/feat/work"], &remote, &[]),
             base,
             "remote changed for {case}"
         );
@@ -428,14 +435,17 @@ fn source_sha256_actual_guarded_push_rejects_malformed_outgoing_then_publishes_v
     let valid = origin_test_object(&f, &repo, &valid);
     f.raw(&["update-ref", "refs/heads/main", &valid], &repo, &[]);
     refused(f.guarded(
-        &["push", "-q", url, "main"],
+        &["push", "-q", url, "main:feat/work"],
         &repo,
         &[("FIXTURE_GH_FAIL", "1")],
     ));
-    assert_eq!(f.raw(&["rev-parse", "refs/heads/main"], &remote, &[]), base);
-    accepted(f.guarded(&["push", "-q", url, "main"], &repo, &[]));
     assert_eq!(
-        f.raw(&["rev-parse", "refs/heads/main"], &remote, &[]),
+        f.raw(&["rev-parse", "refs/heads/feat/work"], &remote, &[]),
+        base
+    );
+    accepted(f.guarded(&["push", "-q", url, "main:feat/work"], &repo, &[]));
+    assert_eq!(
+        f.raw(&["rev-parse", "refs/heads/feat/work"], &remote, &[]),
         valid
     );
 }

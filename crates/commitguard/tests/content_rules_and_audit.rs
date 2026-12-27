@@ -272,7 +272,7 @@ fn pre_push_blocks_unhooked_leaked_commits_before_leaving_machine() {
     fs::write(repo.join("README.md"), "# Init\n").unwrap();
     f.raw(&["add", "README.md"], &repo, &[]);
     accepted(f.guarded(&["commit", "-m", "chore: init repo"], &repo, &[]));
-    accepted(f.guarded(&["push", "-u", "origin", "main"], &repo, &[]));
+    accepted(f.guarded(&["push", "-u", "origin", "main:feat/work"], &repo, &[]));
 
     // Commit a leaked file bypassing hooks (e.g. from an external tool/IDE)
     fs::write(repo.join("script.sh"), "echo /home/asmith/secret\n").unwrap();
@@ -293,7 +293,7 @@ fn pre_push_blocks_unhooked_leaked_commits_before_leaving_machine() {
     );
 
     // Guarded push MUST block it via pre-push diff inspection!
-    let push_out = f.guarded(&["push", "origin", "main"], &repo, &[]);
+    let push_out = f.guarded(&["push", "origin", "main:feat/work"], &repo, &[]);
     refused(push_out.clone());
     let stderr = String::from_utf8_lossy(&push_out.stderr);
     assert!(stderr.contains("no-work-identity"), "{stderr}");

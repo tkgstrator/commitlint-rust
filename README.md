@@ -331,6 +331,30 @@ policy; historical origin requires the operator's retained approved source evide
 and exact outgoing object mapping. A header alone is not proof of origin.
 See [the approved profile](docs/superpowers/specs/2026-10-08-immutable-origin-profile.md).
 
+## Protected branches
+
+The installed `pre-push` hook refuses direct pushes to `master`, `main` and `develop`: updates, first pushes, force pushes and deletions. Create a feature/fix branch and open a Pull Request instead. The decision uses only the destination branch names, before any account or network access, and one blocked ref stops the whole push. Tags are never affected. This is a local guard, not a replacement for server-side branch protection, and the standalone `commitguard push`/`pre-push` checkers do not apply it.
+
+Change the list for every repository with `protected_branches` in the guard's `config.json` (`~/.local/share/commitguard/guard/config.json`); reinstalling keeps it, and a missing field means the default:
+
+```json
+{ "protected_branches": ["main", "trunk", "release/*"] }
+```
+
+Entries are case-sensitive short branch names or globs (`*` stays within one path segment, `**` crosses `/`); names starting with `refs/` and entries with characters or patterns unsafe in a Git ref (including `[` and `]`) are refused. An empty list protects nothing.
+
+A scope in `~/.config/commitguard/rules.json` (under `$XDG_CONFIG_HOME` when set) can replace the list for its repositories. Policies supplied through `COMMITGUARD_RULES` or `COMMITGUARD_RULES_JSON` never change it. Without the field, or when no scope matches the push destination, the `config.json` list applies, including to `"identity": "passthrough"` scopes:
+
+```json
+{
+  "schema_version": 1,
+  "scopes": [
+    { "name": "notes", "remotes": ["github.com/me/notes"], "protected_branches": [] },
+    { "name": "work", "remotes": ["gitlab.corp.example/**"], "identity": "passthrough", "protected_branches": ["release/*"] }
+  ]
+}
+```
+
 ## Generic content rules, scopes, `scan`, and `audit`
 
 ### Which account is checked
@@ -356,6 +380,7 @@ CommitGuard can optionally load an external, user-owned JSON policy file (`~/.co
 
 - **Scopes (`scopes`)** match normalized remote URLs (`remotes`) or directory prefixes (`gitdirs`). First match wins. Setting `"identity": "passthrough"` lets non-GitHub repositories (such as a separate corporate Git host) coexist on the same workstation while still enforcing `"identity": "gh"` and content rules on personal GitHub repositories.
 - **`"identity"`** is optional and defaults to `"auto"`. `auto` follows the domain of the repository's `origin` with no configuration (see *Which account is checked*); the explicit values override that choice for the scope: `"gh"` always checks the `github.com` `gh` account, `"gitlab"` always checks the `glab` account, `"passthrough"` checks no identity.
+- **`"protected_branches"`** is optional and replaces the global list for the scope; it only takes effect in `~/.config/commitguard/rules.json` (see *Protected branches*).
 - **Rules (`rules`)** match `literal`, `regex`, or `glob` patterns across `targets` (`author`, `committer`, `message`, `diff`, `path`, `pr`), with optional `allow_paths` and `allow_repos` exemptions.
 - **Redacted diagnostics**: violations report only `rule_id`, `target`, and `location` and never echo matched sensitive text into terminal or CI logs.
 - **Hooks**: when a rules file is present, `pre-commit` inspects staged paths and diffs, `commit-msg` inspects messages, and `pre-push` inspects outgoing commits.

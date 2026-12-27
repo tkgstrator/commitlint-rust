@@ -122,8 +122,13 @@ fn guard_config(ctx: &Context) -> Result<Value> {
     } else {
         saved_previous
     };
+    let protected_branches = previous
+        .as_ref()
+        .and_then(|v| v.get("protected_branches"))
+        .cloned()
+        .unwrap_or_else(|| json!(crate::default_protected_branches()));
     let (git, gh) = (&ctx.git, &ctx.gh);
-    let updated_config = json!({"schema_version":crate::SCHEMA_VERSION,"git":git,"gh":gh,"root":root,"previous_hooks":prev,"repo_hooks":repo_hooks,"verify_programs":verifiers});
+    let updated_config = json!({"schema_version":crate::SCHEMA_VERSION,"git":git,"gh":gh,"root":root,"previous_hooks":prev,"repo_hooks":repo_hooks,"verify_programs":verifiers,"protected_branches":protected_branches});
     let mut config_value = previous.clone().unwrap_or_else(|| json!({}));
     let existing = config_value
         .as_object_mut()
@@ -137,8 +142,9 @@ fn guard_config(ctx: &Context) -> Result<Value> {
     {
         existing.insert(key.clone(), value.clone());
     }
-    let _: Config = serde_json::from_value(config_value.clone())
+    let parsed: Config = serde_json::from_value(config_value.clone())
         .map_err(|_| "invalid native guard configuration")?;
+    crate::validate_protected_branches(&parsed.protected_branches)?;
     Ok(config_value)
 }
 

@@ -95,6 +95,7 @@ fn upgrade_carries_records_over_without_chaining_into_the_former_guard() {
     // A missing record is rediscovered from Git, which names the old wrapper.
     old["verify_programs"] = json!({"openpgp": "/fixture/gpg", "x509": "/fixture/gpgsm"});
     old["user_metadata"] = json!({"keep": "unchanged"});
+    old["protected_branches"] = json!(["trunk", "release/*"]);
     write_json(&old_config, &old);
     let old_bytes = fs::read(&old_config).unwrap();
 
@@ -114,7 +115,13 @@ fn upgrade_carries_records_over_without_chaining_into_the_former_guard() {
 
     let config = read_json(&f.guard_root().join("config.json"));
     assert_eq!(config["root"], f.guard_root().display().to_string());
-    for key in ["git", "previous_hooks", "repo_hooks", "user_metadata"] {
+    for key in [
+        "git",
+        "previous_hooks",
+        "repo_hooks",
+        "user_metadata",
+        "protected_branches",
+    ] {
         assert_eq!(config[key], old[key], "{key}");
     }
     assert_eq!(config["verify_programs"]["openpgp"], "/fixture/gpg");

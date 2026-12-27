@@ -166,6 +166,10 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 pub fn find_tool(name: &str) -> Result<PathBuf> {
+    find_tool_excluding(name, |_| false)
+}
+/// Like [`find_tool`], passing over rejected candidates to later `PATH` entries.
+pub(crate) fn find_tool_excluding(name: &str, excluded: impl Fn(&Path) -> bool) -> Result<PathBuf> {
     let paths = std::env::var_os("PATH").ok_or("PATH is unavailable")?;
     let mut candidates: Vec<PathBuf> = std::env::split_paths(&paths)
         .map(|p| p.join(name))
@@ -177,7 +181,7 @@ pub fn find_tool(name: &str) -> Result<PathBuf> {
             .collect();
     }
     for candidate in candidates.drain(..) {
-        if !candidate.is_file() || !executable(&candidate) {
+        if !candidate.is_file() || !executable(&candidate) || excluded(&candidate) {
             continue;
         }
         let path = candidate
@@ -188,7 +192,8 @@ pub fn find_tool(name: &str) -> Result<PathBuf> {
             if let Some(root) = path.parent().and_then(Path::parent) {
                 let config = root.join("config.json");
                 if config.is_file()
-                    && (root.join("bin/gh-commit-guard").is_file()
+                    && (root.join("bin").join(crate::CLI).is_file()
+                        || root.join("bin").join(crate::LEGACY_CLI).is_file()
                         || root.file_name() == Some(OsStr::new("git-identity-guard")))
                 {
                     let value: serde_json::Value = serde_json::from_slice(
@@ -231,10 +236,14 @@ pub fn executable(path: &Path) -> bool {
         path.is_file()
     }
 }
-pub fn auto_config() -> Result<Option<Config>> {
+/// The installation directory implied by the running executable.
+pub(crate) fn executable_root() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|_| "cannot find guard executable")?;
     let parent = exe.parent().ok_or("guard executable has no parent")?;
-    let config = parent.parent().unwrap_or(parent).join("config.json");
+    Ok(parent.parent().unwrap_or(parent).to_path_buf())
+}
+pub fn auto_config() -> Result<Option<Config>> {
+    let config = executable_root()?.join("config.json");
     if config.is_file() {
         Ok(Some(Config::read(&config)?))
     } else {

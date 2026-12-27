@@ -1,6 +1,9 @@
 //! Embedded skill resources and managed names.
 pub(super) const SKILL: &str = include_str!("../../../../resources/SKILL.md");
-pub(super) const NAME: &str = "gh-commit-identity";
+/// Skill directory, instruction marker and shell marker name.
+pub(super) const NAME: &str = "commitguard";
+/// Marker name written before the rename; recognized only to supersede it.
+pub(super) const LEGACY_NAME: &str = "gh-commit-identity";
 pub(super) const REFERENCES: &[(&str, &str)] = &[
     (
         "host-setup.md",

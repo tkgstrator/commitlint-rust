@@ -1,5 +1,5 @@
 ---
-name: gh-commit-identity
+name: commitguard
 description: Apply the explicitly opted-in gh-only strict personal commit policy before Git commit/rewrite/push operations and policy failures. Use for requested setup; never install or impose this policy merely because a plugin is loaded.
 ---
 

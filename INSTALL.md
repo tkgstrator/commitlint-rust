@@ -33,6 +33,8 @@ The `commitlint` Formula has no gh dependency or setup action. `commitguard` req
 
 Formula updates use the final published archive hashes. The follow-up distribution PR synchronizes the independent and compatibility Formulae after the v0.5.0 tag build publishes its immutable assets. Unreleased source changes require a new coordinated version, installer tag, assets and Formulae; rebuilding source does not update the published release.
 
+Native setup installs the guard in `~/.local/share/commitguard/guard` (`config.json`, `bin/`, `hooks/`) and keeps its backups in `~/.local/share/commitguard/backups`. Releases up to v0.5.0 used `~/.local/share/gh-commit-identity`. Running `commitguard install` again carries that configuration over, points Git and the shell PATH block at the new location, and replaces the managed agent instruction block. Until then, `commitguard fix` keeps using the old configuration. Setup leaves the old directory and the old `skills/gh-commit-identity` copies in place because terminals and agents opened earlier may still use them; remove them once those are closed.
+
 An explicit downgrade with the archived v0.1.0 installer does not manage the new `commitguard` path. After such a downgrade, use `gh-commit-guard` until reinstalling the newer version; the stale canonical copy must not be treated as the downgraded guard.
 
 ## Maintainer release steps

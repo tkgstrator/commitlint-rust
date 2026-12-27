@@ -1,6 +1,8 @@
 //! Enforce native hooks while preserving the original hooks and their stdin.
 use crate::{
-    Config, Identity, Result, audit, core, provider,
+    Config, Identity, Result, audit, core,
+    managed::ManagedPaths,
+    provider,
     rules::{
         IdentityMode, Policy, Target, format_findings_error, normalize_remote_url, repo_remotes,
         repo_root,
@@ -65,23 +67,31 @@ fn expand_home(path: &Path) -> PathBuf {
     }
     path.to_path_buf()
 }
+fn managed_paths(cfg: &Config) -> ManagedPaths {
+    ManagedPaths::new(env::var_os("HOME").map(PathBuf::from), &cfg.root)
+}
 fn original(cfg: &Config, name: &str, args: &[String], payload: Option<&[u8]>) -> Result<i32> {
     let Some((common, worktree)) = repository_dirs(cfg, name)? else {
         return Ok(0);
     };
-    let previous = env::var_os("GIT_IDENTITY_PREVIOUS_HOOKS_PATH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            cfg.repo_hooks
-                .get(&worktree.to_string_lossy().to_string())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            cfg.repo_hooks
-                .get(&common.to_string_lossy().to_string())
-                .map(PathBuf::from)
-        })
-        .or_else(|| cfg.previous_hooks.clone());
+    // A guard is never an original hook chain. A shell opened before the install
+    // root moved still runs the previous Git shim, which names these hooks as
+    // the original ones; such a value yields to the next saved record.
+    let managed = managed_paths(cfg);
+    let saved = |directory: &Path| {
+        cfg.repo_hooks
+            .get(&directory.to_string_lossy().to_string())
+            .map(PathBuf::from)
+    };
+    let previous = [
+        env::var_os("GIT_IDENTITY_PREVIOUS_HOOKS_PATH").map(PathBuf::from),
+        saved(&worktree),
+        saved(&common),
+        cfg.previous_hooks.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| absolute(&expand_home(path)).is_ok_and(|path| !managed.contains(&path)));
     let folder = previous
         .map(|path| expand_home(&path))
         .filter(|path| path.is_dir())
@@ -91,10 +101,7 @@ fn original(cfg: &Config, name: &str, args: &[String], payload: Option<&[u8]>) -
         return Ok(0);
     }
     let target = absolute(&target)?;
-    if target == absolute(&cfg.hooks().join(name))?
-        || target == absolute(&cfg.cli())?
-        || target == absolute(&cfg.canonical_cli())?
-    {
+    if managed.contains(&target) {
         return Ok(0);
     }
     let mut command = Command::new(&target);
@@ -292,8 +299,7 @@ fn signing_entry(cfg: &Config, kind: &str, args: &[String]) -> Result<i32> {
     if !path.is_absolute() || !util::executable(path) {
         return Err("saved native verification backend unavailable".into());
     }
-    if absolute(path)? == absolute(&cfg.cli())?
-        || absolute(path)? == absolute(&cfg.canonical_cli())?
+    if managed_paths(cfg).contains(path)
         || env::current_exe().ok().and_then(|p| p.canonicalize().ok()) == path.canonicalize().ok()
     {
         return Err("recursive verification backend is forbidden".into());

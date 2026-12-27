@@ -9,6 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
+pub const SHELLS: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".profile", ".bashrc"];
 static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Fixture {
     pub root: PathBuf,
@@ -174,7 +175,41 @@ esac
         path
     }
     pub fn guard_root(&self) -> PathBuf {
+        self.home.join(".local/share/commitguard/guard")
+    }
+    pub fn legacy_guard_root(&self) -> PathBuf {
         self.home.join(".local/share/gh-commit-identity/guard")
+    }
+    /// Turn a fresh host installation into the layout written up to v0.5.0.
+    pub fn use_legacy_layout(&self) {
+        let share = self.home.join(".local/share");
+        fs::rename(share.join("commitguard"), share.join("gh-commit-identity")).unwrap();
+        for skill in self.skill_dirs() {
+            fs::rename(&skill, skill.with_file_name("gh-commit-identity")).unwrap();
+        }
+        let root = self.legacy_guard_root();
+        let mut files = vec![
+            root.join("config.json"),
+            self.global.clone(),
+            self.codex.join("AGENTS.md"),
+            self.home.join(".claude/CLAUDE.md"),
+        ];
+        files.extend(["openpgp", "ssh", "x509"].map(|kind| root.join(format!("sign-{kind}"))));
+        files.extend(SHELLS.map(|file| self.home.join(file)));
+        for entry in fs::read_dir(root.join("hooks")).unwrap() {
+            files.push(entry.unwrap().path());
+        }
+        for file in files {
+            let text = fs::read_to_string(&file)
+                .unwrap()
+                .replace("guard/bin/commitguard'", "guard/bin/gh-commit-guard'")
+                .replace("share/commitguard/", "share/gh-commit-identity/")
+                .replace("skills/commitguard/", "skills/gh-commit-identity/")
+                .replace("commitguard PATH", "gh-commit-identity PATH")
+                .replace("commitguard -->", "gh-commit-identity -->");
+            // Writing in place keeps each file's executable or private mode.
+            fs::write(&file, text).unwrap();
+        }
     }
     pub fn install(&self, extra: &[&str]) -> Output {
         self.install_with(legacy_exe(), extra)
@@ -247,8 +282,8 @@ impl Fixture {
     }
     pub fn skill_dirs(&self) -> [PathBuf; 2] {
         [
-            self.codex.join("skills/gh-commit-identity"),
-            self.home.join(".claude/skills/gh-commit-identity"),
+            self.codex.join("skills/commitguard"),
+            self.home.join(".claude/skills/commitguard"),
         ]
     }
 }

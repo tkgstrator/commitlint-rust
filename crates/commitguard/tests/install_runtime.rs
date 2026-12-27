@@ -295,7 +295,8 @@ fn container_global_config_protection_and_normal_repo_mandates() {
     for file in ["AGENTS.md", "CLAUDE.md"] {
         let text = fs::read_to_string(repo.join(file)).unwrap();
         assert!(text.contains("instructions."));
-        assert!(text.contains("gh-commit-identity"));
+        assert!(text.contains("<!-- commitguard -->"));
+        assert!(!text.contains("gh-commit-identity"));
     }
 }
 #[test]
@@ -311,7 +312,7 @@ fn missing_gh_refuses_without_activation_or_credential_copy() {
 #[test]
 fn failed_setup_rolls_back_existing_files_and_global_config() {
     let f = Fixture::new();
-    let skill = f.codex.join("skills/gh-commit-identity");
+    let skill = f.codex.join("skills/commitguard");
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "Previous skill text.\n").unwrap();
     fs::write(f.codex.join("AGENTS.md"), "Previous agent rules.\n").unwrap();
@@ -319,7 +320,7 @@ fn failed_setup_rolls_back_existing_files_and_global_config() {
     fs::create_dir_all(&claude).unwrap();
     fs::write(
         claude.join("CLAUDE.md"),
-        "<!-- gh-commit-identity -->\nmalformed block\n",
+        "<!-- commitguard -->\nmalformed block\n",
     )
     .unwrap();
     let global = fs::read(&f.global).unwrap();
@@ -339,11 +340,11 @@ fn failed_setup_rolls_back_existing_files_and_global_config() {
 fn container_symlinked_skill_target_is_refused_before_host_file_changes() {
     let f = Fixture::new();
     let repo = f.repo("container symlinks");
-    let protected = f.home.join(".claude/skills/gh-commit-identity");
+    let protected = f.home.join(".claude/skills/commitguard");
     fs::create_dir_all(&protected).unwrap();
     fs::write(protected.join("SKILL.md"), "Protected host skill.\n").unwrap();
     fs::create_dir_all(repo.join(".claude/skills")).unwrap();
-    std::os::unix::fs::symlink(&protected, repo.join(".claude/skills/gh-commit-identity")).unwrap();
+    std::os::unix::fs::symlink(&protected, repo.join(".claude/skills/commitguard")).unwrap();
     let global = fs::read(&f.global).unwrap();
     refused(f.install(&["--container", "--repo", &repo.display().to_string()]));
     assert_eq!(
@@ -384,7 +385,7 @@ fn container_unrelated_package_and_skill_symlinks_are_preserved() {
         );
         assert!(
             repo.join(agent)
-                .join("skills/gh-commit-identity/SKILL.md")
+                .join("skills/commitguard/SKILL.md")
                 .is_file()
         );
     }
@@ -538,7 +539,8 @@ fn symlinked_profile_preserves_symlink_mode_and_existing_content() {
     );
     let body = fs::read_to_string(&target).unwrap();
     assert!(body.contains("# Existing profile content"));
-    assert!(body.contains("gh-commit-identity"));
+    assert!(body.contains("# commitguard PATH"));
+    assert!(body.contains(".local/share/commitguard/guard/bin"));
 }
 #[test]
 fn existing_global_config_lock_failure_rolls_back_activation() {
@@ -718,7 +720,7 @@ fn container_codex_home_must_resolve_within_the_repository() {
         None,
     ));
     assert!(
-        repo.join(".codex-container/skills/gh-commit-identity/SKILL.md")
+        repo.join(".codex-container/skills/commitguard/SKILL.md")
             .is_file()
     );
 }

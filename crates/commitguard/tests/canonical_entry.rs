@@ -64,15 +64,18 @@ fn install_through_canonical_binary_writes_both_names_everywhere() {
                 0o755
             );
         }
-        // Generated checkers keep their legacy path.
+        // Generated checkers invoke the canonical name, not the alias.
         let check = fs::read_to_string(skill.join("scripts/check")).unwrap();
-        assert!(check.contains("bin/gh-commit-guard"), "{check}");
-        assert!(!check.contains("bin/commitguard"), "{check}");
+        assert!(check.contains("bin/commitguard'"), "{check}");
+        assert!(!check.contains("gh-commit-"), "{check}");
     }
     let config = f.guard_root().join("config.json");
-    let hook = fs::read_to_string(f.guard_root().join("hooks/pre-push")).unwrap();
-    assert!(hook.contains("bin/gh-commit-guard"), "{hook}");
-    assert!(hook.contains(&config.display().to_string()));
+    for wrapper in ["hooks/pre-push", "sign-openpgp", "sign-ssh", "sign-x509"] {
+        let text = fs::read_to_string(f.guard_root().join(wrapper)).unwrap();
+        assert!(text.contains("guard/bin/commitguard'"), "{text}");
+        assert!(!text.contains("gh-commit-"), "{text}");
+        assert!(text.contains(&config.display().to_string()));
+    }
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["root"], f.guard_root().display().to_string());
@@ -129,11 +132,11 @@ fn canonical_install_target_in_container_cannot_enter_host_agent_configuration()
 }
 
 #[test]
-fn canonical_write_failure_rolls_back_the_whole_installation() {
+fn alias_write_failure_rolls_back_the_whole_installation() {
     let f = Fixture::new();
-    let skill = f.codex.join("skills/gh-commit-identity");
-    // A directory where the canonical skill executable belongs fails mid-transaction.
-    fs::create_dir_all(skill.join("bin/commitguard")).unwrap();
+    let skill = f.codex.join("skills/commitguard");
+    // A directory where the alias belongs fails after the canonical executable is written.
+    fs::create_dir_all(skill.join("bin/gh-commit-guard")).unwrap();
     fs::write(skill.join("SKILL.md"), "Previous skill text.\n").unwrap();
     let global = fs::read(&f.global).unwrap();
     refused(f.install(&[]));
@@ -142,7 +145,7 @@ fn canonical_write_failure_rolls_back_the_whole_installation() {
         fs::read_to_string(skill.join("SKILL.md")).unwrap(),
         "Previous skill text.\n"
     );
-    assert!(!skill.join("bin/gh-commit-guard").exists());
+    assert!(!skill.join("bin/commitguard").exists());
     assert!(!f.guard_root().join("bin/git").exists());
     assert!(!f.guard_root().join("bin/commitguard").exists());
 }

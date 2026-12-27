@@ -1,8 +1,5 @@
 //! Backup-first managed writes with reverse-order rollback.
-use super::{
-    assets::NAME,
-    paths::{absolute, io, mode, projected, replace_file, set_mode},
-};
+use super::paths::{absolute, io, mode, projected, replace_file, set_mode};
 use crate::Result;
 use std::{
     collections::BTreeMap,
@@ -25,9 +22,7 @@ impl Transaction {
         Ok(Self {
             saved: BTreeMap::new(),
             order: Vec::new(),
-            backup: home
-                .join(".local/share")
-                .join(NAME)
+            backup: crate::data_dir(home)
                 .join("backups")
                 .join(format!("{time}-{}", std::process::id())),
         })

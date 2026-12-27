@@ -174,7 +174,7 @@ pub(super) fn fingerprint(
             file_fingerprint(&mut hash, &absolute(&explicit)?, true)?;
         }
         file_fingerprint(&mut hash, &cfg.cli(), true)?;
-        file_fingerprint(&mut hash, &cfg.canonical_cli(), true)?;
+        file_fingerprint(&mut hash, &cfg.legacy_cli(), true)?;
         file_fingerprint(&mut hash, &cfg.root.join("bin/git"), true)?;
         for kind in ["openpgp", "ssh", "x509"] {
             file_fingerprint(&mut hash, &cfg.root.join(format!("sign-{kind}")), false)?;

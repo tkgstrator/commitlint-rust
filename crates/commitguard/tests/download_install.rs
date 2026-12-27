@@ -269,19 +269,11 @@ fn bootstrap_real_native_install_is_isolated_and_skills_only_is_idempotent() {
         );
         f.cleanup_checked();
     }
-    assert!(
-        f.home
-            .join("codex/skills/gh-commit-identity/SKILL.md")
-            .is_file()
-    );
-    assert!(
-        f.home
-            .join("claude/skills/gh-commit-identity/SKILL.md")
-            .is_file()
-    );
+    assert!(f.home.join("codex/skills/commitguard/SKILL.md").is_file());
+    assert!(f.home.join("claude/skills/commitguard/SKILL.md").is_file());
     assert!(
         !f.home
-            .join(".local/share/gh-commit-identity/guard/bin/git")
+            .join(".local/share/commitguard/guard/bin/git")
             .exists()
     );
     assert_eq!(
@@ -299,7 +291,7 @@ fn bootstrap_real_native_install_is_isolated_and_skills_only_is_idempotent() {
     );
     assert!(
         f.home
-            .join(".local/share/gh-commit-identity/guard/bin/git")
+            .join(".local/share/commitguard/guard/bin/git")
             .is_file()
     );
     f.cleanup_checked();

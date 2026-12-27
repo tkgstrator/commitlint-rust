@@ -384,7 +384,7 @@ fn execute(cfg: &Config, root: &Path, j: &mut Journal) -> Result<()> {
     storage::release_lock(&storage::root(&j.receipt.common_dir)?)
 }
 fn prerequisites(cfg: &Config) -> Result<()> {
-    if !cfg.canonical_cli().is_file()
+    if !cfg.cli().is_file()
         || !cfg.hooks().is_dir()
         || !fs::metadata(&cfg.git).map(|m| m.is_file()).unwrap_or(false)
     {

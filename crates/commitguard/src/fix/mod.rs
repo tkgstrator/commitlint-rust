@@ -95,19 +95,13 @@ pub fn run(args: &[String], cfg: Option<&Config>) -> Result<()> {
     // discovery local to fix; all existing public checker/config behavior stays.
     let discovered = if cfg.is_none() {
         match std::env::var_os("HOME") {
-            Some(home) => {
-                let root = PathBuf::from(home).join(".local/share/gh-commit-identity/guard");
-                let path = root.join("config.json");
-                if std::fs::symlink_metadata(&path).is_ok() {
-                    let installed = Config::read(&path)?;
-                    if installed.root != root {
-                        return Err("installed fix configuration root mismatch".into());
-                    }
-                    Some(installed)
-                } else {
-                    None
-                }
-            }
+            Some(home) => crate::installed_guard_root(Path::new(&home))?
+                .map(|root| {
+                    let installed = Config::read(&root.join("config.json"))?;
+                    installed.require_root(&root)?;
+                    Ok::<_, String>(installed)
+                })
+                .transpose()?,
             None => None,
         }
     } else {

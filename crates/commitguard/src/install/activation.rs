@@ -1,12 +1,13 @@
 //! Transactional writes: skills, instruction blocks, then (unless skills-only) the Git guard.
 use super::{
-    assets::{AGENT_YAML, HOOKS, NAME, REFERENCES, SIGNERS, SKILL},
+    assets::{AGENT_YAML, HOOKS, LEGACY_NAME, NAME, REFERENCES, SIGNERS, SKILL},
+    blocks::{self, Eol, Markers},
     instructions::mandate,
     paths::{io, mode, quote, set_mode},
     preflight::Context,
     transaction::Transaction,
 };
-use crate::{Config, Result, util};
+use crate::{CLI, Config, LEGACY_CLI, Result, managed::ManagedPaths, util};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +25,7 @@ pub(super) fn activate(ctx: &Context, tx: &mut Transaction) -> Result<()> {
     )?;
     if ctx.skills_only {
         ctx.setup.command(
-            &ctx.codex_skill.join("bin").join(ctx.exe),
+            &ctx.codex_skill.join("bin").join(CLI),
             &["--strict", "account"],
             false,
             false,
@@ -45,15 +46,11 @@ fn install_skills(ctx: &Context, tx: &mut Transaction) -> Result<()> {
         }
         let launcher = format!(
             "#!/bin/sh\nexec {} \"$@\"\n",
-            quote(&skill.join("bin").join(ctx.exe))?
+            quote(&skill.join("bin").join(CLI))?
         );
         tx.write(&skill.join("scripts/check"), launcher.as_bytes(), 0o755)?;
-        tx.write(&skill.join("bin").join(ctx.exe), &ctx.binary, 0o755)?;
-        tx.write(
-            &skill.join("bin").join(ctx.canonical_exe),
-            &ctx.binary,
-            0o755,
-        )?;
+        tx.write(&skill.join("bin").join(CLI), &ctx.binary, 0o755)?;
+        tx.write(&skill.join("bin").join(LEGACY_CLI), &ctx.binary, 0o755)?;
         tx.write(&skill.join("agents/openai.yaml"), AGENT_YAML, 0o644)?;
     }
     Ok(())
@@ -68,8 +65,11 @@ fn git_value(ctx: &Context, args: &[&str]) -> Result<String> {
     )
 }
 
-fn guard_config(ctx: &Context, hooks: &Path) -> Result<Value> {
+fn guard_config(ctx: &Context) -> Result<Value> {
     let (root, previous) = (&ctx.root, &ctx.previous);
+    // Saved records may already name a guard, for example after a manual edit
+    // or an interrupted upgrade. Carrying those over would chain into a guard.
+    let managed = ManagedPaths::new(Some(ctx.home.clone()), root);
     let old_hooks = git_value(
         ctx,
         &["config", "--global", "--path", "--get", "core.hooksPath"],
@@ -80,6 +80,7 @@ fn guard_config(ctx: &Context, hooks: &Path) -> Result<Value> {
         .map(|v| serde_json::from_value(v.clone()).map_err(|_| "invalid verifier records"))
         .transpose()?
         .unwrap_or_default();
+    verifiers.retain(|_, program| !managed.contains(Path::new(program)));
     for (kind, key, fallback) in [
         ("openpgp", "gpg.program", "gpg"),
         ("ssh", "gpg.ssh.program", "ssh-keygen"),
@@ -87,10 +88,8 @@ fn guard_config(ctx: &Context, hooks: &Path) -> Result<Value> {
     ] {
         if !verifiers.contains_key(kind) {
             let configured = git_value(ctx, &["config", "--global", "--get", key])?;
-            let value = if configured.is_empty()
-                || configured == root.join(format!("sign-{kind}")).to_string_lossy()
-            {
-                util::find_tool(fallback)
+            let value = if configured.is_empty() || managed.contains(Path::new(&configured)) {
+                util::find_tool_excluding(fallback, |path| managed.contains(path))
                     .map(|v| v.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| fallback.into())
             } else {
@@ -99,21 +98,32 @@ fn guard_config(ctx: &Context, hooks: &Path) -> Result<Value> {
             verifiers.insert(kind.into(), value);
         }
     }
+    let names_guard = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|path| managed.contains(Path::new(path)))
+    };
     let saved_previous = previous
         .as_ref()
         .and_then(|v| v.get("previous_hooks"))
+        .filter(|v| !names_guard(v))
         .cloned()
         .unwrap_or(Value::Null);
-    let prev = if !old_hooks.is_empty()
-        && Path::new(&old_hooks) != hooks
-        && Path::new(&old_hooks) != ctx.home.join(".codex/git-identity-guard/hooks")
-    {
+    let mut repo_hooks = previous
+        .as_ref()
+        .and_then(|v| v.get("repo_hooks"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(records) = repo_hooks.as_object_mut() {
+        records.retain(|_, path| !names_guard(path));
+    }
+    let prev = if !old_hooks.is_empty() && !managed.contains(Path::new(&old_hooks)) {
         Value::String(old_hooks)
     } else {
         saved_previous
     };
     let (git, gh) = (&ctx.git, &ctx.gh);
-    let updated_config = json!({"schema_version":1,"git":git,"gh":gh,"root":root,"previous_hooks":prev,"repo_hooks":previous.as_ref().and_then(|v|v.get("repo_hooks")).cloned().unwrap_or(json!({})),"verify_programs":verifiers});
+    let updated_config = json!({"schema_version":crate::SCHEMA_VERSION,"git":git,"gh":gh,"root":root,"previous_hooks":prev,"repo_hooks":repo_hooks,"verify_programs":verifiers});
     let mut config_value = previous.clone().unwrap_or_else(|| json!({}));
     let existing = config_value
         .as_object_mut()
@@ -186,42 +196,29 @@ fn configure_git(ctx: &Context, tx: &mut Transaction, hooks: &Path) -> Result<()
     Ok(())
 }
 
-/// Shell profile PATH block; kept separate from the instruction block's marker semantics.
+/// Shell profile PATH block, superseding one that names the former install root.
 fn shell_block(original: &str, root: &Path) -> Result<String> {
-    let begin = format!("# {NAME} PATH");
-    let end = format!("# /{NAME} PATH");
-    let block = format!(
-        "{begin}\nexport PATH={}:\"$PATH\"\n{end}",
-        quote(&root.join("bin"))?
-    );
-    match (original.find(&begin), original.find(&end)) {
-        (Some(a), Some(b)) if b >= a => Ok(format!(
-            "{}{}{}",
-            &original[..a],
-            block,
-            &original[b + end.len()..]
-        )),
-        (None, None) => Ok(format!(
-            "{}{}\n{}\n",
-            original,
-            if original.is_empty() || original.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            },
-            block
-        )),
-        _ => Err("malformed managed shell block".into()),
-    }
+    let markers = |name: &str| Markers {
+        begin: format!("# {name} PATH"),
+        end: format!("# /{name} PATH"),
+    };
+    blocks::replace(
+        original,
+        &markers(NAME),
+        &markers(LEGACY_NAME),
+        &format!("export PATH={}:\"$PATH\"", quote(&root.join("bin"))?),
+        Eol::Lf,
+        "malformed managed shell block",
+    )
 }
 
 fn install_guard(ctx: &Context, tx: &mut Transaction) -> Result<()> {
     let (root, config_path, binary) = (&ctx.root, &ctx.config_path, &ctx.binary);
     let hooks = root.join("hooks");
-    let cli = root.join("bin").join(ctx.exe);
-    let config_value = guard_config(ctx, &hooks)?;
+    let cli = root.join("bin").join(CLI);
+    let config_value = guard_config(ctx)?;
     tx.write(&cli, binary, 0o755)?;
-    tx.write(&root.join("bin").join(ctx.canonical_exe), binary, 0o755)?;
+    tx.write(&root.join("bin").join(LEGACY_CLI), binary, 0o755)?;
     tx.write(&root.join("bin").join(ctx.git_exe), binary, 0o755)?;
     tx.write(
         config_path,

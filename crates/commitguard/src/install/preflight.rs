@@ -4,7 +4,7 @@ use super::{
     command::Setup,
     paths::{absolute, io, projected},
 };
-use crate::{Result, util};
+use crate::{CLI, LEGACY_CLI, Result, util};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -19,9 +19,8 @@ pub(super) struct Context {
     pub(super) codex_skill: PathBuf,
     pub(super) claude_skill: PathBuf,
     pub(super) root: PathBuf,
+    pub(super) legacy_root: PathBuf,
     pub(super) config_path: PathBuf,
-    pub(super) exe: &'static str,
-    pub(super) canonical_exe: &'static str,
     pub(super) git_exe: &'static str,
     pub(super) binary: Vec<u8>,
     pub(super) git: PathBuf,
@@ -78,27 +77,41 @@ fn parse(args: &[String]) -> Result<Options> {
     })
 }
 
-fn load(path: &Path) -> Result<Value> {
-    serde_json::from_slice(&io(fs::read(path), "read existing guard configuration")?)
-        .map_err(|_| "existing guard configuration is malformed".into())
+fn load(root: &Path) -> Result<Value> {
+    let bytes = io(
+        fs::read(root.join("config.json")),
+        "read existing guard configuration",
+    )?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "existing guard configuration is malformed")?;
+    // Records written before versioning lack the field and use version 1.
+    if value
+        .get("schema_version")
+        .is_some_and(|version| version.as_u64() != Some(crate::SCHEMA_VERSION.into()))
+    {
+        return Err("unsupported existing guard configuration version".into());
+    }
+    Ok(value)
 }
 
 /// Reads the existing guard record, then validates it and returns the Git it names.
 fn previous_config(
     home: &Path,
     root: &Path,
-    config_path: &Path,
+    legacy_root: &Path,
     container: bool,
     git: &mut PathBuf,
 ) -> Result<Option<Value>> {
     let mut previous: Option<Value> = None;
-    if config_path.exists() {
-        previous = Some(load(config_path)?);
+    if let Some(installed) = crate::installed_guard_root(home)? {
+        // Possibly the former install root, which shares the current one's
+        // ownership: carry its hook, verifier and native Git records over.
+        previous = Some(load(&installed)?);
     } else if !container {
         // In containers ~/.codex can be a host mount. Never migrate its guard
         // configuration or native paths into the container-owned installation.
-        let old = home.join(".codex/git-identity-guard/config.json");
-        if old.exists() {
+        let old = home.join(".codex/git-identity-guard");
+        if crate::has_config(&old)? {
             previous = Some(load(&old)?);
         }
     }
@@ -118,7 +131,10 @@ fn previous_config(
                     .and_then(|p| Path::new(p).parent().map(PathBuf::from))
             })
             .ok_or("incompatible existing guard root")?;
-        if old_root != root && old_root != home.join(".codex/git-identity-guard") {
+        if old_root != root
+            && old_root != legacy_root
+            && old_root != home.join(".codex/git-identity-guard")
+        {
             return Err("refusing unrelated guard configuration".into());
         }
         if old.get("gh").and_then(Value::as_str).is_none() {
@@ -148,12 +164,13 @@ fn check_container(ctx: &Context, repo: &Path, codex: &Path) -> Result<()> {
     targets.push(crate::auth::cache_directory_for_home(home)?);
     targets.extend([
         root.clone(),
+        ctx.legacy_root.clone(),
         ctx.setup.global.clone(),
         root.join("config.json"),
-        root.join("bin").join(ctx.exe),
-        root.join("bin").join(ctx.canonical_exe),
+        root.join("bin").join(CLI),
+        root.join("bin").join(LEGACY_CLI),
         root.join("bin").join(ctx.git_exe),
-        home.join(".local/share").join(NAME).join("backups"),
+        crate::data_dir(home).join("backups"),
     ]);
     if let Some(local) = &ctx.local_config {
         targets.push(local.clone());
@@ -169,8 +186,8 @@ fn check_container(ctx: &Context, repo: &Path, codex: &Path) -> Result<()> {
         targets.extend([
             skill.clone(),
             skill.join("SKILL.md"),
-            skill.join("bin").join(ctx.exe),
-            skill.join("bin").join(ctx.canonical_exe),
+            skill.join("bin").join(CLI),
+            skill.join("bin").join(LEGACY_CLI),
             skill.join("agents/openai.yaml"),
             skill.join("scripts/check"),
         ]);
@@ -232,25 +249,17 @@ pub(super) fn prepare(args: &[String]) -> Result<Context> {
     let claude = absolute(&claude)?;
     let codex_skill = codex.join("skills").join(NAME);
     let claude_skill = claude.join("skills").join(NAME);
-    let root = home.join(".local/share").join(NAME).join("guard");
+    let root = crate::guard_root(&home);
+    let legacy_root = crate::legacy_guard_root(&home);
     let config_path = root.join("config.json");
     let executable = io(env::current_exe(), "locate native guard binary")?;
-    let exe = if cfg!(windows) {
-        "gh-commit-guard.exe"
-    } else {
-        "gh-commit-guard"
-    };
-    let canonical_exe = if cfg!(windows) {
-        "commitguard.exe"
-    } else {
-        "commitguard"
-    };
     let git_exe = if cfg!(windows) { "git.exe" } else { "git" };
     let binary = io(fs::read(&executable), "read native guard binary")?;
     let mut git = util::find_tool("git")?;
     let gh = util::find_tool("gh")?;
-    let previous = previous_config(&home, &root, &config_path, container, &mut git)?;
+    let previous = previous_config(&home, &root, &legacy_root, container, &mut git)?;
     if git == root.join("bin").join(git_exe)
+        || git == legacy_root.join("bin").join(git_exe)
         || git == home.join(".codex/git-identity-guard/bin/git")
     {
         return Err("native Git backend resolves to a guard shim".into());
@@ -296,9 +305,8 @@ pub(super) fn prepare(args: &[String]) -> Result<Context> {
         codex_skill,
         claude_skill,
         root,
+        legacy_root,
         config_path,
-        exe,
-        canonical_exe,
         git_exe,
         binary,
         git,

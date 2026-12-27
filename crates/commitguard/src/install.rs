@@ -3,6 +3,7 @@ use crate::Result;
 
 mod activation;
 mod assets;
+mod blocks;
 mod command;
 mod instructions;
 mod paths;

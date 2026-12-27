@@ -88,10 +88,7 @@ pub(super) fn replace_file(path: &Path, bytes: &[u8], permissions: u32) -> Resul
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock unavailable")?
         .as_nanos();
-    let temporary = parent.join(format!(
-        ".gh-commit-guard-{}-{time}.tmp",
-        std::process::id()
-    ));
+    let temporary = parent.join(format!(".commitguard-{}-{time}.tmp", std::process::id()));
     let result = (|| -> Result<()> {
         let mut file = io(
             fs::OpenOptions::new()

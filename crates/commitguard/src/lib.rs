@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod bulk;
+mod checks;
 pub mod cli;
 pub mod core;
 pub mod fix;

@@ -359,6 +359,7 @@ CommitGuard can optionally load an external, user-owned JSON policy file (`~/.co
 - **Rules (`rules`)** match `literal`, `regex`, or `glob` patterns across `targets` (`author`, `committer`, `message`, `diff`, `path`, `pr`), with optional `allow_paths` and `allow_repos` exemptions.
 - **Redacted diagnostics**: violations report only `rule_id`, `target`, and `location` and never echo matched sensitive text into terminal or CI logs.
 - **Hooks**: when a rules file is present, `pre-commit` inspects staged paths and diffs, `commit-msg` inspects messages, and `pre-push` inspects outgoing commits.
+- **Standalone checks**: when a rules file is present, `commitguard message`, `commits`, `push` and `pre-push` resolve the scope like the hooks and apply its identity check and content rules. `push` and `pre-push` use each push destination, `message` and `commits` the current repository. In the JSON output `identity` is the `gh` account, `{"email": ...}` for GitLab, `null` when the scope is `passthrough`, and a list when several push URLs are checked against different accounts. A `passthrough` scope without content rules does not inspect outgoing commits, so `push` and `pre-push` report an empty `checked`. Without a rules file these commands check the `github.com` `gh` account whatever the host, unlike the hooks. `account` and `identity` always report the `gh` account.
 - **Local & scheduled remote auditing**:
 
 ```sh

@@ -1,5 +1,11 @@
 //! Fresh human identity and raw Git object/live outgoing-history checks.
-use crate::{Config, Identity, Result, policy, util};
+use crate::{
+    Config, Identity, Result,
+    checks::{self, Checks, Expected},
+    policy,
+    rules::{IdentityMode, Policy},
+    util,
+};
 use regex::Regex;
 use serde::Serialize;
 use std::{
@@ -358,84 +364,98 @@ pub fn validate_pre_push(cfg: &Config, args: &[String], payload: &[u8]) -> Resul
         return Err("pre-push requires remote name and exact destination URL".into());
     }
     let tools = tools(Some(cfg))?;
-    let policy = crate::rules::Policy::load_optional(None, None)?;
-    let dest_url = args[1].clone();
-    let root = crate::rules::repo_root(&tools.git);
-    let scope = policy
-        .as_ref()
-        .map(|p| p.resolve_scope(std::slice::from_ref(&dest_url), root.as_deref()));
-    // The push destination's host decides (github.com or a host gh is logged in to: gh, otherwise glab) unless a
-    // scope says otherwise; a destination without a host (a local bare remote) falls back to the repository's origin.
-    let provider =
-        crate::provider::detect(&[crate::rules::normalize_remote_url(&dest_url)], &|host| {
-            crate::provider::gh_logged_in(&tools.gh, host)
-        })
-        .unwrap_or_else(|| crate::provider::of_repo(&tools.git, &tools.gh));
-    let mode = crate::provider::effective_mode(
-        scope
-            .as_ref()
-            .map_or(crate::rules::IdentityMode::Auto, |s| s.identity),
-        &provider,
-    )?;
-    let passthrough = mode == crate::rules::IdentityMode::Passthrough;
-    let gitlab = mode == crate::rules::IdentityMode::Gitlab;
-    let has_rules = scope.as_ref().is_some_and(|s| !s.rule_ids.is_empty());
-
-    if passthrough && !has_rules {
+    let policy = Policy::load_optional(None, None)?;
+    let url = &args[1];
+    let checks = Checks::of_destination(&tools, policy.as_ref(), url, IdentityMode::Auto)?;
+    if checks.is_empty() {
         return Ok(());
     }
-
     let report = outgoing_at(
         &tools.git,
-        std::slice::from_ref(&dest_url),
+        std::slice::from_ref(url),
         pre_push_sources(&tools.git, payload)?,
     )?;
-
-    if gitlab {
-        // Resolved online per push, like the gh account: the destination host is the one being pushed to.
-        let matched = scope
-            .as_ref()
-            .map(|s| s.matched_remotes.clone())
-            .unwrap_or_default();
-        let email = crate::gitlab::expected_email(&provider, &matched)?;
-        for oid in &report.checked {
-            crate::gitlab::check_commit(&tools.git, oid, &email)?;
-        }
-    } else if !passthrough {
-        let identity = strict_account(&tools)?;
-        for oid in &report.checked {
-            validate_commit(&tools.git, oid, &identity)?;
-        }
+    let expected = checks.expected(|| strict_account(&tools))?;
+    for oid in &report.checked {
+        checks::check_commit(&tools.git, oid, &expected)?;
     }
-
-    if let (Some(p), Some(s)) = (policy.as_ref(), scope.as_ref())
-        && has_rules
-    {
-        let slug = crate::rules::normalize_remote_url(&dest_url);
-        let mut all_findings = Vec::new();
-        for oid in &report.checked {
-            all_findings.extend(crate::audit::scan_commit(
-                &tools.git,
-                oid,
-                p,
-                s,
-                Some(&slug),
-            )?);
-        }
-        if !all_findings.is_empty() {
-            return Err(crate::rules::format_findings_error(&all_findings));
-        }
-    }
-    Ok(())
+    checks.check_content(&tools.git, &report.checked)
 }
+/// Checks the outgoing commits of every destination against that destination's own scope, like one `pre-push` hook
+/// run per URL. `sources` receives whether any destination is checked at all.
+fn check_destinations(
+    tools: &Tools,
+    policy: Option<&Policy>,
+    urls: &[String],
+    sources: impl FnOnce(bool) -> Result<Vec<Source>>,
+) -> Result<(Outgoing, Vec<Expected>)> {
+    if urls.is_empty() {
+        return Err("push destination is unresolved".into());
+    }
+    let destinations = urls
+        .iter()
+        .map(|url| Checks::of_destination(tools, policy, url, WITHOUT_POLICY))
+        .collect::<Result<Vec<_>>>()?;
+    // The gh account is verified online, once for all destinations that need it.
+    let mut verified: Option<Identity> = None;
+    let mut expected = Vec::new();
+    for checks in &destinations {
+        expected.push(checks.expected(|| {
+            if verified.is_none() {
+                verified = Some(strict_account(tools)?);
+            }
+            verified
+                .clone()
+                .ok_or_else(|| "gh identity unavailable".into())
+        })?);
+    }
+    let sources = sources(destinations.iter().any(|checks| !checks.is_empty()))?;
+    let mut outgoing = Vec::new();
+    for (checks, url) in destinations.iter().zip(urls) {
+        outgoing.push(if checks.is_empty() {
+            Vec::new()
+        } else {
+            outgoing_at(&tools.git, std::slice::from_ref(url), sources.clone())?.checked
+        });
+    }
+    for ((checks, expected), oids) in destinations.iter().zip(&expected).zip(&outgoing) {
+        for oid in oids {
+            checks::check_commit(&tools.git, oid, expected)?;
+        }
+        checks.check_content(&tools.git, oids)?;
+    }
+    let checked: BTreeSet<String> = outgoing.into_iter().flatten().collect();
+    Ok((
+        Outgoing {
+            checked: checked.into_iter().collect(),
+            sources,
+            destinations: urls.len(),
+        },
+        expected,
+    ))
+}
+/// The identity the report names: `null` when none was checked, and a list only when push destinations are checked
+/// against different accounts.
+fn reported_identity(expected: &[Expected]) -> serde_json::Value {
+    let mut distinct = Vec::new();
+    for identity in expected.iter().filter_map(Expected::json) {
+        if !distinct.contains(&identity) {
+            distinct.push(identity);
+        }
+    }
+    match distinct.len() {
+        0 => serde_json::Value::Null,
+        1 => distinct.remove(0),
+        _ => distinct.into(),
+    }
+}
+/// Without a rules file the standalone commands keep checking the `gh` account, whatever the repository's host.
+const WITHOUT_POLICY: IdentityMode = IdentityMode::Gh;
+
 pub fn check(mode: &str, args: &[String], cfg: Option<&Config>) -> Result<()> {
     let tools = tools(cfg)?;
-    let identity = if matches!(mode, "push" | "pre-push") {
-        strict_account(&tools)?
-    } else {
-        account(&tools)?
-    };
     if mode == "account" || mode == "identity" {
+        let identity = account(&tools)?;
         if !args.is_empty() {
             return Err("identity/account take no arguments".into());
         }
@@ -448,34 +468,54 @@ pub fn check(mode: &str, args: &[String], cfg: Option<&Config>) -> Result<()> {
         );
         return Ok(());
     }
+    let policy = Policy::load_optional(None, None)?;
+    let policy = policy.as_ref();
     let mut report = Outgoing {
         checked: Vec::new(),
         sources: Vec::new(),
         destinations: 0,
     };
-    match mode {
+    let expected = match mode {
         "message" => {
-            if args.len() == 2 && args[0] == "--clean" {
-                check_effective(&tools.git, &identity, true)?;
-                crate::hooks::clean_message(&tools.git, Path::new(&args[1]), &identity)?;
-            } else {
-                if args.len() != 1 {
-                    return Err("message requires one file or --clean FILE".into());
+            let (clean, path) = match args {
+                [flag, path] if flag == "--clean" => (true, Path::new(path)),
+                [path] => (false, Path::new(path)),
+                _ => return Err("message requires one file or --clean FILE".into()),
+            };
+            let checks = Checks::of_repository(&tools, policy, WITHOUT_POLICY)?;
+            let expected = checks.expected(|| account(&tools))?;
+            let read = || fs::read(path).map_err(|_| "cannot read message file");
+            match &expected {
+                Expected::Gh(identity) if clean => {
+                    check_effective(&tools.git, identity, true)?;
+                    crate::hooks::clean_message(&tools.git, path, identity)?;
                 }
-                let bytes = fs::read(&args[0]).map_err(|_| "cannot read message file")?;
-                validate_message_with_git(&tools.git, &bytes, &identity)?;
+                Expected::Gh(identity) => {
+                    validate_message_with_git(&tools.git, &read()?, identity)?;
+                }
+                // Like the hooks: no message policy outside gh, so --clean leaves the file as it is.
+                Expected::Gitlab(email) if clean => {
+                    crate::gitlab::check_effective(&tools.git, email, true)?;
+                }
+                Expected::Gitlab(_) | Expected::Unchecked => {}
             }
+            checks.check_message(&read()?, "message")?;
             report.checked.push("candidate".into());
+            vec![expected]
         }
         "commits" => {
             if args.is_empty() {
                 return Err("commits requires explicit source refs".into());
             }
+            let checks = Checks::of_repository(&tools, policy, WITHOUT_POLICY)?;
+            let expected = checks.expected(|| account(&tools))?;
             for reference in args {
                 let oid = resolve_commit(&tools.git, reference)?.ok_or("source is not a commit")?;
-                validate_commit(&tools.git, &oid, &identity)?;
+                checks::check_commit(&tools.git, &oid, &expected)?;
                 report.checked.push(oid);
             }
+            checks.check_content(&tools.git, &report.checked)?;
+            vec![expected]
         }
         "push" => {
             if args.len() < 2 || args[0].starts_with('-') {
@@ -493,26 +533,26 @@ pub fn check(mode: &str, args: &[String], cfg: Option<&Config>) -> Result<()> {
                 None,
                 Duration::from_secs(15),
             )?;
-            let urls = if named.code == 0 {
+            let urls: Vec<String> = if named.code == 0 {
                 text(&named.stdout)?.lines().map(str::to_string).collect()
             } else {
                 vec![args[0].clone()]
             };
-            let sources = args[1..]
-                .iter()
-                .map(|reference| {
-                    Ok(Source {
-                        reference: reference.clone(),
-                        oid: resolve_commit(&tools.git, reference)?
-                            .ok_or("source is not a commit")?,
-                        destination: None,
+            let expected;
+            (report, expected) = check_destinations(&tools, policy, &urls, |_| {
+                args[1..]
+                    .iter()
+                    .map(|reference| {
+                        Ok(Source {
+                            reference: reference.clone(),
+                            oid: resolve_commit(&tools.git, reference)?
+                                .ok_or("source is not a commit")?,
+                            destination: None,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            report = outgoing_at(&tools.git, &urls, sources)?;
-            for oid in &report.checked {
-                validate_commit(&tools.git, oid, &identity)?;
-            }
+                    .collect()
+            })?;
+            expected
         }
         "pre-push" => {
             if args.len() != 1 {
@@ -522,22 +562,52 @@ pub fn check(mode: &str, args: &[String], cfg: Option<&Config>) -> Result<()> {
             io::stdin()
                 .read_to_end(&mut payload)
                 .map_err(|_| "cannot read pre-push updates")?;
-            report = outgoing_at(&tools.git, args, pre_push_sources(&tools.git, &payload)?)?;
-            for oid in &report.checked {
-                validate_commit(&tools.git, oid, &identity)?;
-            }
+            let expected;
+            (report, expected) = check_destinations(&tools, policy, args, |checked| {
+                // Like the hook, an unchecked destination does not inspect the updates.
+                if checked {
+                    pre_push_sources(&tools.git, &payload)
+                } else {
+                    Ok(Vec::new())
+                }
+            })?;
+            expected
         }
         _ => return Err("unknown native checker mode".into()),
-    }
+    };
     println!(
         "{}",
-        serde_json::json!({"valid":true,"identity":identity,"checked":report.checked,"sources":report.sources,"destinations":report.destinations})
+        serde_json::json!({"valid":true,"identity":reported_identity(&expected),"checked":report.checked,"sources":report.sources,"destinations":report.destinations})
     );
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reported_identity_is_a_list_only_for_different_accounts() {
+        let gh = || {
+            Expected::Gh(Identity {
+                login: "tester".into(),
+                email: "44+tester@users.noreply.github.com".into(),
+            })
+        };
+        let gitlab = || Expected::Gitlab("alice@corp.example".into());
+        let gh_json =
+            serde_json::json!({"login":"tester","email":"44+tester@users.noreply.github.com"});
+        let gitlab_json = serde_json::json!({"email":"alice@corp.example"});
+        assert!(reported_identity(&[]).is_null());
+        assert!(reported_identity(&[Expected::Unchecked]).is_null());
+        assert_eq!(reported_identity(&[gh(), gh()]), gh_json);
+        assert_eq!(
+            reported_identity(&[Expected::Unchecked, gitlab()]),
+            gitlab_json
+        );
+        assert_eq!(
+            reported_identity(&[gitlab(), gh(), gitlab()]),
+            serde_json::json!([gitlab_json, gh_json])
+        );
+    }
     #[test]
     fn raw_identity_and_header_validation() {
         let identity = Identity {

@@ -1,12 +1,10 @@
 //! Enforce native hooks while preserving the original hooks and their stdin.
 use crate::{
-    Config, Identity, Result, audit, core,
+    Config, Identity, Result,
+    checks::{Checks, Expected},
+    core,
     managed::ManagedPaths,
-    provider,
-    rules::{
-        IdentityMode, Policy, Target, format_findings_error, normalize_remote_url, repo_remotes,
-        repo_root,
-    },
+    rules::{IdentityMode, Policy},
     util,
 };
 use std::{
@@ -356,48 +354,26 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
         "pre-commit" | "pre-merge-commit" | "prepare-commit-msg" | "commit-msg" | "pre-rebase"
     ) {
         let policy = Policy::load_optional(None, None)?;
-        let (scope, repo_slug) = if let Some(ref p) = policy {
-            let remotes = repo_remotes(&cfg.git);
-            let root = repo_root(&cfg.git);
-            let resolved = p.resolve_scope(&remotes, root.as_deref());
-            let slug = remotes.first().map(|u| normalize_remote_url(u));
-            (Some(resolved), slug)
-        } else {
-            (None, None)
-        };
-        // The origin's host decides (github.com or a host gh is logged in to: gh, otherwise glab) unless a scope says otherwise.
-        let provider = provider::of_repo(&cfg.git, &cfg.gh);
-        let mode = provider::effective_mode(
-            scope.as_ref().map_or(IdentityMode::Auto, |s| s.identity),
-            &provider,
-        )?;
-        let passthrough = mode == IdentityMode::Passthrough;
-        let gitlab = mode == IdentityMode::Gitlab;
-
-        if gitlab {
+        let tools = core::tools(Some(cfg))?;
+        let checks = Checks::of_repository(&tools, policy.as_ref(), IdentityMode::Auto)?;
+        let expected = checks.expected(|| core::account(&tools))?;
+        if let Expected::Gitlab(email) = &expected {
             // Identity only (emails of author/committer); GitLab has no commit message policy here.
-            let matched = scope
-                .as_ref()
-                .map(|s| s.matched_remotes.clone())
-                .unwrap_or_default();
-            let email = crate::gitlab::expected_email(&provider, &matched)?;
-            crate::gitlab::check_effective(&cfg.git, &email, name != "pre-rebase")?;
-        } else if !passthrough {
-            let tools = core::tools(Some(cfg))?;
-            let identity = core::account(&tools)?;
-            core::check_effective(&cfg.git, &identity, name != "pre-rebase")?;
+            crate::gitlab::check_effective(&cfg.git, email, name != "pre-rebase")?;
+        } else if let Expected::Gh(identity) = &expected {
+            core::check_effective(&cfg.git, identity, name != "pre-rebase")?;
             if matches!(name, "prepare-commit-msg" | "commit-msg") {
-                check_cherry_author(cfg, &identity)?;
+                check_cherry_author(cfg, identity)?;
                 let path = args
                     .first()
                     .ok_or("message hook requires its message file")?;
                 if name == "commit-msg" {
-                    clean_message(&cfg.git, Path::new(path), &identity)?;
+                    clean_message(&cfg.git, Path::new(path), identity)?;
                 } else {
                     core::validate_trailers_with_git(
                         &cfg.git,
                         &fs::read(path).map_err(|_| "cannot read prepared message")?,
-                        &identity,
+                        identity,
                     )?;
                 }
             }
@@ -418,26 +394,19 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
                     None,
                 )?;
                 for oid in core::text(&commits)?.lines() {
-                    check_rebase_source(cfg, oid, &identity)?;
+                    check_rebase_source(cfg, oid, identity)?;
                 }
             }
         }
 
-        if let (Some(p), Some(s)) = (policy.as_ref(), scope.as_ref()) {
+        if policy.is_some() {
             if matches!(name, "pre-commit" | "pre-merge-commit") {
-                let findings = audit::scan_staged(&cfg.git, p, s, repo_slug.as_deref())?;
-                if !findings.is_empty() {
-                    return Err(format_findings_error(&findings));
-                }
+                checks.check_staged(&cfg.git)?;
             } else if matches!(name, "prepare-commit-msg" | "commit-msg")
                 && let Some(path) = args.first()
             {
                 let bytes = fs::read(path).map_err(|_| "cannot read commit message")?;
-                let text = String::from_utf8_lossy(&bytes);
-                let findings = p.check_text(s, Target::Message, &text, name, repo_slug.as_deref());
-                if !findings.is_empty() {
-                    return Err(format_findings_error(&findings));
-                }
+                checks.check_message(&bytes, name)?;
             }
         }
     }
